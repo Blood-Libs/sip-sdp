@@ -1,0 +1,355 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `is_valid_sip_token`,
+/// `peek_sip_start_line`, and `next_sip_frame`, plus `std.Tape` property/round-trip tests
+/// (SipUri, NameAddr, SipMessage, SessionDescription, IceCandidate, Via) and trap-free arbitrary byte fuzzing.
+namespace sip_sdp
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sip_hot_paths_happy() -> bool fails { SipSdpError } {
+    // 1. Token validation
+    let t1: bool = is_valid_sip_token("INVITE")
+    let t2: bool = is_valid_sip_token("z9hG4bK776asdhds")
+    let t3: bool = is_valid_sip_token_bytes("Call-ID!%*_+`'~.")
+    let t4: bool = !is_valid_sip_token("bad header")
+    let t5: bool = !is_valid_sip_token("")
+
+    // 2. Start-line peek on Request and Response (including compact `l:` and folded `Content-Length`)
+    let req_bytes: [u8] = "INVITE sip:bob@biloxi.com SIP/2.0\r\nVia: SIP/2.0/TCP pc33.atlanta.com;branch=z9hG4bK1\r\nContent-Length: 4\r\n\r\nv=0\n"
+    let resp_bytes: [u8] = "SIP/2.0 200 OK\r\nVia: SIP/2.0/TCP pc33.atlanta.com;branch=z9hG4bK1\r\nl: 2\r\n\r\nhi"
+    let pk_req: SipStartLinePeek = peek_sip_start_line(req_bytes)?
+    let pk_resp: SipStartLinePeek = peek_sip_start_line(resp_bytes)?
+
+    // 3. TCP framing via `next_sip_frame` (complete, keepalive-prefixed, incomplete header, incomplete body)
+    let f_req: SipFrameScan = next_sip_frame(req_bytes)
+    let f_ka: SipFrameScan = next_sip_frame("\r\n\r\nSIP/2.0 180 Ringing\r\nContent-Length: 0\r\n\r\n")
+    let f_inc_h: SipFrameScan = next_sip_frame("OPTIONS sip:a@b SIP/2.0\r\nVia: SIP/2.0/TCP h\r\n")
+    let f_inc_b: SipFrameScan = next_sip_frame("MESSAGE sip:a@b SIP/2.0\r\nContent-Length: 10\r\n\r\n123")
+
+    let ok_f_req: bool = f_req is .Complete { body_len: 4u64, has_content_length: true, .. }
+    let ok_f_ka: bool = f_ka is .Complete { frame_start: 4u64, body_len: 0u64, .. }
+    let ok_inc_h: bool = f_inc_h == .Incomplete { needed: .None }
+    let ok_inc_b: bool = f_inc_b == .Incomplete { needed: .Some(7u64) }
+
+    t1 && t2 && t3 && t4 && t5
+        && pk_req.kind == .Request
+        && pk_req.method == .Some(.Invite)
+        && pk_req.content_length == .Some(4u64)
+        && pk_resp.kind == .Response
+        && pk_resp.status_code == 200u16
+        && pk_resp.content_length == .Some(2u64)
+        && ok_f_req
+        && ok_f_ka
+        && ok_inc_h
+        && ok_inc_b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sip_hot_paths_errors() -> bool {
+    let e1: Result<SipStartLinePeek, SipSdpError> = try peek_sip_start_line("")
+    let e2: Result<SipStartLinePeek, SipSdpError> = try peek_sip_start_line("INVALID\r\n\r\n")
+    let e3: Result<SipStartLinePeek, SipSdpError> = try peek_sip_start_line("SIP/2.0 999 Bad\r\n\r\n")
+    let f_bad: SipFrameScan = next_sip_frame("INVITE sip:a@b SIP/2.0\r\nContent-Length: 1\r\nl: 2\r\n\r\nab")
+    let f_bad_ver: SipFrameScan = next_sip_frame("INVITE sip:a@b HTTP/1.1\r\n\r\n")
+
+    e1.is_err()
+        && e2.is_err()
+        && e3.is_err()
+        && (f_bad is .Invalid { error: .InvalidContentLength { .. } })
+        && (f_bad_ver is .Invalid { error: .InvalidVersion { .. } })
+}
+
+test "budget: is_valid_sip_token, peek_sip_start_line, and next_sip_frame execute with 0 heap allocs" {
+    assert zero_alloc_sip_hot_paths_happy()?
+    assert zero_alloc_sip_hot_paths_errors()
+}
+
+// --- `std.Tape` Generators ---
+
+priv fn draw_alpha(mut t: std.Tape, alpha: [u8], min_len: u64, max_extra: u64) -> str {
+    let n: u64 = min_len + t.pick(max_extra + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        out.push_byte(alpha[t.pick(alpha.len())])
+    }
+    out.to_str() ?? "a"
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_sip_uri(mut t: std.Tape) -> SipUri {
+    let tok_a: [u8] = "abcxyz0129-_"
+    let host_a: [u8] = "abc012"
+    let scheme: SipScheme = if t.pick(2u64) == 0u64 { .Sip } else { .Sips }
+    let user: Option<str> = if t.pick(3u64) == 0u64 { .None } else { .Some("u${draw_alpha(mut t, tok_a, 1u64, 6u64)}") }
+    let password: Option<str> = if user.is_some() && t.pick(3u64) == 0u64 { .Some("p${draw_alpha(mut t, tok_a, 1u64, 4u64)}") } else { .None }
+    let host: str = match t.pick(3u64) {
+        0u64 => "h${draw_alpha(mut t, host_a, 1u64, 5u64)}.example.com",
+        1u64 => "192.0.2.${1u64 + t.pick(250u64)}",
+        _ => "[2001:db8::${1u64 + t.pick(999u64)}]",
+    }
+    let port: Option<u16> = if t.pick(2u64) == 0u64 { .None } else { .Some((1024u64 + t.pick(60000u64)).to_u16()) }
+    let params: Vec<(str, Option<str>)> = Vec.new<(str, Option<str>)>()
+    let pcnt: u64 = t.pick(4u64)
+    for _ in 0u64..pcnt {
+        let pk: str = "k${draw_alpha(mut t, host_a, 1u64, 4u64)}"
+        let pv: Option<str> = if t.pick(3u64) == 0u64 { .None } else { .Some("v${draw_alpha(mut t, host_a, 1u64, 4u64)}") }
+        params.push((pk, pv))
+    }
+    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    let hcnt: u64 = t.pick(3u64)
+    for _ in 0u64..hcnt {
+        headers.push(("H${draw_alpha(mut t, host_a, 1u64, 4u64)}", "V${draw_alpha(mut t, host_a, 1u64, 4u64)}"))
+    }
+    SipUri { scheme, user, password, host, port, params, headers }
+}
+
+priv fn draw_name_addr(mut t: std.Tape) -> NameAddr {
+    let dn_a: [u8] = "abc ABC 012\"\\-."
+    let tok_a: [u8] = "abc012-_"
+    let display_name: Option<str> = if t.pick(2u64) == 0u64 { .None } else { .Some(draw_alpha(mut t, dn_a, 1u64, 10u64)) }
+    let uri: SipUri = draw_sip_uri(mut t)
+    let params: Vec<(str, Option<str>)> = Vec.new<(str, Option<str>)>()
+    let pcnt: u64 = t.pick(3u64)
+    for _ in 0u64..pcnt {
+        let k: str = "p${draw_alpha(mut t, tok_a, 1u64, 4u64)}"
+        let v: Option<str> = if t.pick(3u64) == 0u64 { .None } else { .Some("val${draw_alpha(mut t, tok_a, 1u64, 6u64)}") }
+        params.push((k, v))
+    }
+    NameAddr { display_name, uri, params }
+}
+
+// --- Property Tests ---
+
+test "property: SipUri and NameAddr lossless round-trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        let u: SipUri = draw_sip_uri(mut t)
+        let uf: str = u.format()
+        let up: SipUri = parse_sip_uri(uf)?
+        assert up == u
+
+        let na: NameAddr = draw_name_addr(mut t)
+        let naf: str = na.format()
+        let nap: NameAddr = parse_name_addr(naf)?
+        assert nap == na
+    }
+}
+
+test "property: SipMessage format_sip -> parse_sip round-trip + next_sip_frame + sip_to_json" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let val_a: [u8] = "abcXYZ012-.:;/=@"
+    for _ in 0u64..24u64 {
+        let body: Vec<u8> = draw_bytes(mut t, 48u64)
+        let hdrs: Vec<SipHeader> = Vec.new<SipHeader>()
+        hdrs.push(SipHeader { name: "Via", value: "SIP/2.0/TCP host.example.com:5060;branch=z9hG4bK${t.pick(999999u64)}" })
+        hdrs.push(SipHeader { name: "Call-ID", value: "cid-${t.pick(999999u64)}@example.com" })
+        let extra_h: u64 = t.pick(3u64)
+        for j in 0u64..extra_h {
+            hdrs.push(SipHeader { name: "X-Custom-${j}", value: "v${draw_alpha(mut t, val_a, 1u64, 12u64)}" })
+        }
+        hdrs.push(SipHeader { name: "Content-Length", value: "${body.len()}" })
+
+        let msg: SipMessage = if t.pick(2u64) == 0u64 {
+            let method: SipMethod = match t.pick(6u64) {
+                0u64 => .Invite,
+                1u64 => .Register,
+                2u64 => .Options,
+                3u64 => .Message,
+                4u64 => .Subscribe,
+                _ => .Extension("X-${t.pick(99u64)}"),
+            }
+            .Request {
+                method,
+                uri: draw_sip_uri(mut t),
+                version: SipVersion.v2_0(),
+                headers: hdrs,
+                body,
+            }
+        } else {
+            let sc: u16 = (100u64 + t.pick(500u64)).to_u16()
+            .Response {
+                version: SipVersion.v2_0(),
+                status_code: sc,
+                reason: default_reason_phrase(sc),
+                headers: hdrs,
+                body,
+            }
+        }
+
+        let wire: Vec<u8> = format_sip(msg)
+        let scan: SipFrameScan = next_sip_frame(wire.view_of())
+        match scan {
+            .Complete { frame_start, frame_end, body_len, has_content_length, .. } => {
+                assert frame_start == 0u64
+                assert frame_end == wire.len()
+                assert body_len == msg.body_len()
+                assert has_content_length
+            },
+            _ => assert false,
+        }
+        let reparsed: SipMessage = parse_sip(wire.view_of())?
+        assert reparsed == msg
+
+        let j: str = sip_to_json(msg)
+        let _ = std.json.decode<std.json.Value>(j)?
+    }
+}
+
+test "property: SessionDescription format_sdp -> parse_sdp round-trip + sdp_to_json" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tok_a: [u8] = "abc012-_"
+    for _ in 0u64..24u64 {
+        let origin: SdpOrigin = SdpOrigin {
+            username: "u${draw_alpha(mut t, tok_a, 1u64, 5u64)}",
+            sess_id: "${1000u64 + t.pick(999999u64)}",
+            sess_version: "${t.pick(999u64)}",
+            nettype: "IN",
+            addrtype: "IP4",
+            unicast_address: "198.51.100.${1u64 + t.pick(250u64)}",
+        }
+        let conn: Option<SdpConnection> = if t.pick(2u64) == 0u64 {
+            .None
+        } else {
+            .Some(SdpConnection {
+                nettype: "IN",
+                addrtype: "IP4",
+                address: "233.252.0.${1u64 + t.pick(250u64)}",
+                ttl: if t.pick(2u64) == 0u64 { .None } else { .Some((1u64 + t.pick(127u64)).to_u8()) },
+                num_addresses: .None,
+            })
+        }
+        let timings: Vec<SdpTiming> = [SdpTiming { start: t.pick(100000u64), stop: t.pick(100000u64), repeats: Vec.new<SdpRepeat>() }]
+        let attrs: Vec<SdpAttribute> = Vec.new<SdpAttribute>()
+        attrs.push(SdpAttribute { name: "group", value: .Some("BUNDLE 0") })
+        let media: Vec<MediaDescription> = Vec.new<MediaDescription>()
+        let mcnt: u64 = t.pick(3u64)
+        for m_i in 0u64..mcnt {
+            let m_attrs: Vec<SdpAttribute> = Vec.new<SdpAttribute>()
+            m_attrs.push(SdpAttribute { name: "mid", value: .Some("${m_i}") })
+            m_attrs.push(SdpAttribute { name: "rtcp-mux", value: .None })
+            media.push(MediaDescription {
+                media_type: if m_i == 0u64 { "audio" } else { "video" },
+                port: (9u64 + t.pick(50000u64)).to_u16(),
+                port_count: if t.pick(3u64) == 0u64 { .Some(2u16) } else { .None },
+                proto: "UDP/TLS/RTP/SAVPF",
+                fmts: ["111", "0"],
+                title: .None,
+                connection: .None,
+                bandwidths: Vec.new<SdpBandwidth>(),
+                encryption_key: .None,
+                attributes: m_attrs,
+            })
+        }
+        let sdp: SessionDescription = SessionDescription {
+            version: 0u8,
+            origin,
+            session_name: "S-${draw_alpha(mut t, tok_a, 1u64, 6u64)}",
+            session_info: if t.pick(2u64) == 0u64 { .None } else { .Some("info ${t.pick(100u64)}") },
+            uri: .None,
+            emails: Vec.new<str>(),
+            phones: Vec.new<str>(),
+            connection: conn,
+            bandwidths: Vec.new<SdpBandwidth>(),
+            timings,
+            time_zones: .None,
+            encryption_key: .None,
+            attributes: attrs,
+            media,
+        }
+
+        let formatted: str = format_sdp(sdp)
+        let reparsed: SessionDescription = parse_sdp(formatted)?
+        assert reparsed == sdp
+
+        let j: str = sdp_to_json(sdp)
+        let _ = std.json.decode<std.json.Value>(j)?
+    }
+}
+
+test "fuzz: arbitrary raw bytes and mutated SIP/SDP inputs never trap in any parser" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let checked: u64 = 0u64
+    for _ in 0u64..80u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 96u64)
+        let view_b: [u8] = raw.view_of()
+
+        let _ = is_valid_sip_token_bytes(view_b)
+        let _ = try peek_sip_start_line(view_b)
+        let frame_v: SipFrameScan = next_sip_frame(view_b)
+        if frame_v is .Complete { frame_start, frame_end, .. } {
+            assert frame_start <= frame_end && frame_end <= view_b.len()
+        }
+        let _ = try parse_sip(view_b)
+        let _ = try parse_sdp_bytes(view_b)
+        let _ = try parse_sip_uri_bytes(view_b)
+        let _ = try parse_name_addr_bytes(view_b)
+
+        // Also exercise string-based typed header & attribute parsers on valid UTF-8 projections
+        let utf8_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(view_b)
+        if utf8_res is .Ok(s) {
+            let _ = try parse_via_list(s)
+            let _ = try parse_cseq(s)
+            let _ = try parse_contact(s)
+            let _ = try parse_digest_auth(s)
+            let _ = try parse_rtpmap(s)
+            let _ = try parse_fmtp(s)
+            let _ = try parse_ice_candidate(s)
+            let _ = try parse_fingerprint(s)
+            let _ = try parse_ssrc(s)
+            let _ = try parse_group(s)
+            let _ = try parse_setup_role(s)
+        }
+        checked += 1u64
+    }
+    assert checked == 80u64
+}
+
+test "property: Via, CSeq, IceCandidate, and DigestParams lossless round-trips" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tok_a: [u8] = "abc012-_"
+    for _ in 0u64..24u64 {
+        let via: Via = Via {
+            protocol_name: "SIP",
+            protocol_version: "2.0",
+            transport: match t.pick(4u64) { 0u64 => "UDP", 1u64 => "TCP", 2u64 => "TLS", _ => "WS" },
+            host: if t.pick(2u64) == 0u64 { "p${t.pick(99u64)}.example.com" } else { "[2001:db8::${1u64 + t.pick(99u64)}]" },
+            port: if t.pick(2u64) == 0u64 { .None } else { .Some((5060u64 + t.pick(100u64)).to_u16()) },
+            params: [
+                ("branch", .Some("z9hG4bK${draw_alpha(mut t, tok_a, 4u64, 6u64)}")),
+                ("rport", if t.pick(2u64) == 0u64 { .None } else { .Some("${40000u64 + t.pick(9999u64)}") }),
+            ],
+        }
+        assert parse_via(via.format())? == via
+
+        let cs: CSeq = CSeq {
+            sequence: t.pick(999999u64).to_u32(),
+            method: if t.pick(2u64) == 0u64 { .Invite } else { .Register },
+        }
+        assert parse_cseq(cs.format())? == cs
+
+        let cand: IceCandidate = IceCandidate {
+            foundation: "${1u64 + t.pick(999999u64)}",
+            component_id: (1u64 + t.pick(2u64)).to_u32(),
+            transport: if t.pick(2u64) == 0u64 { "udp" } else { "tcp" },
+            priority: (1000u64 + t.pick(9999999u64)).to_u32(),
+            address: "198.51.100.${1u64 + t.pick(250u64)}",
+            port: (1024u64 + t.pick(60000u64)).to_u16(),
+            typ: match t.pick(4u64) { 0u64 => .Host, 1u64 => .Srflx, 2u64 => .Prflx, _ => .Relay },
+            raddr: if t.pick(2u64) == 0u64 { .None } else { .Some("10.0.0.${1u64 + t.pick(250u64)}") },
+            rport: if t.pick(2u64) == 0u64 { .None } else { .Some((1024u64 + t.pick(60000u64)).to_u16()) },
+            tcptype: .None,
+            generation: .Some(0u32),
+            ufrag: .Some("uf${draw_alpha(mut t, tok_a, 2u64, 4u64)}"),
+            extensions: Vec.new<(str, str)>(),
+        }
+        assert parse_ice_candidate(cand.format())? == cand
+    }
+}

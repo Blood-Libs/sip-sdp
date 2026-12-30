@@ -1,0 +1,11 @@
+/// Pure Blood Sans-I/O RFC 3261 SIP (Session Initiation Protocol) and RFC 8866 SDP
+/// (Session Description Protocol) + WebRTC SDP extensions (RFC 8445 ICE, RFC 8122 DTLS,
+/// RFC 8843 BUNDLE, RFC 5576 SSRC, RFC 4145 setup) parser, typed headers, TCP framer,
+/// response builder, and RFC 8259 JSON exporter.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "sip_sdp"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

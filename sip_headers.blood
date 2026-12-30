@@ -1,0 +1,905 @@
+/// RFC 3261 SIP methods, compact header expansion (§7.3.3), and typed SIP header parsers & formatters:
+/// `Via`, `CSeq`, `Contact`, `Route`/`Record-Route`, and `DigestParams` (RFC 2617 MD5 + RFC 7616 SHA-256).
+namespace sip_sdp
+
+/// RFC 3261 & IETF extension SIP request methods.
+@derive(Eq, Show)
+pub enum SipMethod {
+    /// RFC 3261 §13 session initiation.
+    Invite,
+    /// RFC 3261 §13.2.2.4 final response acknowledgement.
+    Ack,
+    /// RFC 3261 §15 session termination.
+    Bye,
+    /// RFC 3261 §9 pending request cancellation.
+    Cancel,
+    /// RFC 3261 §10 address-of-record registration.
+    Register,
+    /// RFC 3261 §11 capability query.
+    Options,
+    /// RFC 3262 reliable provisional response acknowledgement.
+    Prack,
+    /// RFC 6665 event subscription.
+    Subscribe,
+    /// RFC 6665 event notification.
+    Notify,
+    /// RFC 3903 event state publication.
+    Publish,
+    /// RFC 2976 / RFC 6086 mid-dialog signaling info.
+    Info,
+    /// RFC 3515 call transfer / referral.
+    Refer,
+    /// RFC 3428 instant messaging.
+    Message,
+    /// RFC 3311 session parameter modification.
+    Update,
+    /// Arbitrary valid RFC 3261 extension method token.
+    Extension(str),
+}
+
+/// Canonical uppercase wire name of `m`.
+pub fn SipMethod.as_str(m: SipMethod) -> str {
+    match m {
+        .Invite => "INVITE",
+        .Ack => "ACK",
+        .Bye => "BYE",
+        .Cancel => "CANCEL",
+        .Register => "REGISTER",
+        .Options => "OPTIONS",
+        .Prack => "PRACK",
+        .Subscribe => "SUBSCRIBE",
+        .Notify => "NOTIFY",
+        .Publish => "PUBLISH",
+        .Info => "INFO",
+        .Refer => "REFER",
+        .Message => "MESSAGE",
+        .Update => "UPDATE",
+        .Extension(s) => s.clone(),
+    }
+}
+
+/// Parse a SIP method token (case-sensitive per RFC 3261 §7.1; validates RFC 3261 `token` for extensions).
+pub fn SipMethod.parse(s: str) -> SipMethod fails { SipSdpError } {
+    if !is_valid_sip_token(s) { fail .InvalidToken { at: 0u64 } }
+    if s == "INVITE" { return .Invite }
+    if s == "ACK" { return .Ack }
+    if s == "BYE" { return .Bye }
+    if s == "CANCEL" { return .Cancel }
+    if s == "REGISTER" { return .Register }
+    if s == "OPTIONS" { return .Options }
+    if s == "PRACK" { return .Prack }
+    if s == "SUBSCRIBE" { return .Subscribe }
+    if s == "NOTIFY" { return .Notify }
+    if s == "PUBLISH" { return .Publish }
+    if s == "INFO" { return .Info }
+    if s == "REFER" { return .Refer }
+    if s == "MESSAGE" { return .Message }
+    if s == "UPDATE" { return .Update }
+    .Extension(s.clone())
+}
+
+/// SIP protocol version (`SIP/<major>.<minor>`, standard is `SIP/2.0`).
+@derive(Copy, Eq, Show)
+pub struct SipVersion {
+    pub major: u8,
+    pub minor: u8,
+}
+
+/// Construct standard `SIP/2.0`.
+@inline
+pub fn SipVersion.v2_0() -> SipVersion {
+    SipVersion { major: 2u8, minor: 0u8 }
+}
+
+/// Format as `SIP/<major>.<minor>`.
+pub fn SipVersion.format(v: SipVersion) -> str {
+    "SIP/${v.major}.${v.minor}"
+}
+
+/// A single unfolded SIP header line (`name: value`).
+@derive(Eq, Show)
+pub struct SipHeader {
+    /// Header field name (with RFC 3261 §7.3.3 compact forms automatically expanded by `parse_sip`).
+    pub name: str,
+    /// Unfolded header field value (leading/trailing LWS trimmed).
+    pub value: str,
+}
+
+// --- RFC 3261 §7.3.3 Compact Header Expansion ---
+
+/// Expand single-letter RFC 3261 §7.3.3 (and RFC 3515 / RFC 6665) compact SIP header forms to
+/// their canonical full names:
+/// `v`->`Via`, `f`->`From`, `t`->`To`, `i`->`Call-ID`, `m`->`Contact`, `l`->`Content-Length`,
+/// `c`->`Content-Type`, `e`->`Content-Encoding`, `s`->`Subject`, `k`->`Supported`,
+/// `o`->`Event`, `u`->`Allow-Events`, `r`->`Refer-To`.
+/// Non-compact names are returned unchanged (cloned).
+pub fn expand_compact_header_name(name: str) -> str {
+    let b: [u8] = name
+    if b.len() == 1u64 {
+        let ch: u8 = ascii_lower_byte(b[0u64])
+        if ch == 118u8 { return "Via" }
+        if ch == 102u8 { return "From" }
+        if ch == 116u8 { return "To" }
+        if ch == 105u8 { return "Call-ID" }
+        if ch == 109u8 { return "Contact" }
+        if ch == 108u8 { return "Content-Length" }
+        if ch == 99u8 { return "Content-Type" }
+        if ch == 101u8 { return "Content-Encoding" }
+        if ch == 115u8 { return "Subject" }
+        if ch == 107u8 { return "Supported" }
+        if ch == 111u8 { return "Event" }
+        if ch == 117u8 { return "Allow-Events" }
+        if ch == 114u8 { return "Refer-To" }
+    }
+    name.clone()
+}
+
+/// Expand any compact form and normalize casing for common standard SIP header names.
+pub fn canonical_header_name(name: str) -> str {
+    let expanded: str = expand_compact_header_name(name)
+    if str_eq_ignore_ascii_case(expanded, "via") { return "Via" }
+    if str_eq_ignore_ascii_case(expanded, "from") { return "From" }
+    if str_eq_ignore_ascii_case(expanded, "to") { return "To" }
+    if str_eq_ignore_ascii_case(expanded, "call-id") { return "Call-ID" }
+    if str_eq_ignore_ascii_case(expanded, "cseq") { return "CSeq" }
+    if str_eq_ignore_ascii_case(expanded, "max-forwards") { return "Max-Forwards" }
+    if str_eq_ignore_ascii_case(expanded, "contact") { return "Contact" }
+    if str_eq_ignore_ascii_case(expanded, "content-length") { return "Content-Length" }
+    if str_eq_ignore_ascii_case(expanded, "content-type") { return "Content-Type" }
+    if str_eq_ignore_ascii_case(expanded, "content-encoding") { return "Content-Encoding" }
+    if str_eq_ignore_ascii_case(expanded, "subject") { return "Subject" }
+    if str_eq_ignore_ascii_case(expanded, "supported") { return "Supported" }
+    if str_eq_ignore_ascii_case(expanded, "event") { return "Event" }
+    if str_eq_ignore_ascii_case(expanded, "allow-events") { return "Allow-Events" }
+    if str_eq_ignore_ascii_case(expanded, "refer-to") { return "Refer-To" }
+    if str_eq_ignore_ascii_case(expanded, "route") { return "Route" }
+    if str_eq_ignore_ascii_case(expanded, "record-route") { return "Record-Route" }
+    if str_eq_ignore_ascii_case(expanded, "authorization") { return "Authorization" }
+    if str_eq_ignore_ascii_case(expanded, "www-authenticate") { return "WWW-Authenticate" }
+    if str_eq_ignore_ascii_case(expanded, "proxy-authenticate") { return "Proxy-Authenticate" }
+    if str_eq_ignore_ascii_case(expanded, "proxy-authorization") { return "Proxy-Authorization" }
+    if str_eq_ignore_ascii_case(expanded, "user-agent") { return "User-Agent" }
+    if str_eq_ignore_ascii_case(expanded, "server") { return "Server" }
+    if str_eq_ignore_ascii_case(expanded, "allow") { return "Allow" }
+    if str_eq_ignore_ascii_case(expanded, "expires") { return "Expires" }
+    expanded
+}
+
+// --- Quote/Angle-Aware Comma Splitter ---
+
+/// Split `bytes[lo..hi]` on `,` characters occurring outside `"..."` and `<...>`.
+priv fn split_comma_spans(bytes: [u8], lo: u64, hi: u64) -> Vec<(u64, u64)> fails { SipSdpError } {
+    let spans: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let in_quote: bool = false
+    let in_angle: bool = false
+    let seg_start: u64 = lo
+    let i: u64 = lo
+    while i < hi {
+        let ch: u8 = bytes[i]
+        if in_quote {
+            if ch == 92u8 {
+                if i + 1u64 >= hi { fail .InvalidHeader { at: i } }
+                i += 2u64
+                continue
+            } else if ch == 34u8 {
+                in_quote = false
+            }
+            i += 1u64
+        } else {
+            if ch == 34u8 {
+                in_quote = true
+            } else if ch == 60u8 {
+                in_angle = true
+            } else if ch == 62u8 {
+                in_angle = false
+            } else if ch == 44u8 && !in_angle {
+                spans.push((seg_start, i))
+                seg_start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+    if in_quote || in_angle { fail .InvalidHeader { at: hi } }
+    spans.push((seg_start, hi))
+    spans
+}
+
+// --- Via Header (RFC 3261 §20.42 + RFC 3581 rport) ---
+
+/// Parsed RFC 3261 §20.42 `Via` entry (`SIP/2.0/UDP pc33.atlanta.com:5060;branch=z9hG4bK776asdhds;rport;received=192.0.2.1`).
+@derive(Eq, Show)
+pub struct Via {
+    /// Protocol name (typically `"SIP"`).
+    pub protocol_name: str,
+    /// Protocol version (typically `"2.0"`).
+    pub protocol_version: str,
+    /// Transport token (e.g., `"UDP"`, `"TCP"`, `"TLS"`, `"WS"`, `"WSS"`, `"SCTP"`).
+    pub transport: str,
+    /// `sent-by` host (hostname, IPv4, or bracketed IPv6 `[::1]`).
+    pub host: str,
+    /// Optional `sent-by` port.
+    pub port: Option<u16>,
+    /// Ordered Via parameters (`branch`, `rport`, `received`, `maddr`, `ttl`, extensions).
+    pub params: Vec<(str, Option<str>)>,
+}
+
+/// Look up a `Via` parameter value by name (case-insensitive).
+pub fn Via.get_param(v: Via, name: str) -> Option<str> {
+    for i in 0u64..v.params.len() {
+        if v.params.get_view(i) is .Some(p) {
+            if str_eq_ignore_ascii_case(p.0, name) {
+                if p.1 is .Some(val) {
+                    return .Some(val.clone())
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// True iff `Via` contains parameter `name` (case-insensitive), valued or valueless (e.g. `rport`).
+pub fn Via.has_param(v: Via, name: str) -> bool {
+    for i in 0u64..v.params.len() {
+        if v.params.get_view(i) is .Some(p) {
+            if str_eq_ignore_ascii_case(p.0, name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Return `;branch=...` parameter if present.
+pub fn Via.branch(v: Via) -> Option<str> {
+    v.get_param("branch")
+}
+
+/// True iff `;branch=` begins with the RFC 3261 §8.1.1.7 magic cookie `"z9hG4bK"`.
+pub fn Via.has_rfc3261_magic_cookie(v: Via) -> bool {
+    if v.branch() is .Some(b) {
+        b.starts_with("z9hG4bK")
+    } else {
+        false
+    }
+}
+
+/// Return `;received=...` IP address parameter if present.
+pub fn Via.received(v: Via) -> Option<str> {
+    v.get_param("received")
+}
+
+/// True iff `;rport` (RFC 3581) is present (with or without a port value).
+pub fn Via.has_rport(v: Via) -> bool {
+    v.has_param("rport")
+}
+
+/// Return numeric `;rport=<port>` if populated by a server.
+pub fn Via.rport(v: Via) -> Option<u16> {
+    let .Some(s) = v.get_param("rport") else { return .None }
+    let b: [u8] = s
+    parse_u16_range(b, 0u64, b.len())
+}
+
+/// Return `;maddr=...` parameter if present.
+pub fn Via.maddr(v: Via) -> Option<str> {
+    v.get_param("maddr")
+}
+
+/// Return numeric `;ttl=...` parameter if present.
+pub fn Via.ttl(v: Via) -> Option<u8> {
+    let .Some(s) = v.get_param("ttl") else { return .None }
+    let b: [u8] = s
+    parse_u8_range(b, 0u64, b.len())
+}
+
+/// Parse a single `Via` entry from `bytes[lo..hi]`.
+priv fn parse_via_range(bytes: [u8], lo: u64, hi: u64) -> Via fails { SipSdpError } {
+    let (a, b) = trim_lws_range(bytes, lo, hi)
+    if a >= b { fail .InvalidVia { at: lo } }
+
+    // 1. sent-protocol: `protocol-name SLASH protocol-version SLASH transport`
+    // Allow optional LWS around `/` per RFC 3261 §25.1 `SLASH = SWS "/" SWS`.
+    let sl1: Option<u64> = .None
+    for i in a..b {
+        if bytes[i] == 47u8 {
+            sl1 = .Some(i)
+            break
+        }
+    }
+    let .Some(s1) = sl1 else { fail .InvalidVia { at: a } }
+    let (pna, pnb) = trim_lws_range(bytes, a, s1)
+    if !is_valid_token_range(bytes, pna, pnb) { fail .InvalidVia { at: pna } }
+    let protocol_name: str = slice_to_owned_str(bytes, pna, pnb)?
+
+    let sl2: Option<u64> = .None
+    for i in (s1 + 1u64)..b {
+        if bytes[i] == 47u8 {
+            sl2 = .Some(i)
+            break
+        }
+    }
+    let .Some(s2) = sl2 else { fail .InvalidVia { at: s1 + 1u64 } }
+    let (pva, pvb) = trim_lws_range(bytes, s1 + 1u64, s2)
+    if !is_valid_token_range(bytes, pva, pvb) { fail .InvalidVia { at: pva } }
+    let protocol_version: str = slice_to_owned_str(bytes, pva, pvb)?
+
+    // Skip LWS after second `/` to reach transport token
+    let t_start: u64 = s2 + 1u64
+    while t_start < b && is_lws_byte(bytes[t_start]) { t_start += 1u64 }
+    let t_end: u64 = t_start
+    while t_end < b && !is_lws_byte(bytes[t_end]) { t_end += 1u64 }
+    if !is_valid_token_range(bytes, t_start, t_end) { fail .InvalidVia { at: t_start } }
+    let transport: str = slice_to_owned_str(bytes, t_start, t_end)?
+
+    // Must have LWS between sent-protocol and sent-by
+    if t_end >= b || !is_lws_byte(bytes[t_end]) { fail .InvalidVia { at: t_end } }
+    let sb_start: u64 = t_end
+    while sb_start < b && is_lws_byte(bytes[sb_start]) { sb_start += 1u64 }
+    if sb_start >= b { fail .InvalidVia { at: sb_start } }
+
+    // Locate first `;` (start of via-params)
+    let semi_pos: u64 = b
+    for i in sb_start..b {
+        if bytes[i] == 59u8 {
+            semi_pos = i
+            break
+        }
+    }
+    let (ha, hb) = trim_lws_range(bytes, sb_start, semi_pos)
+    if ha >= hb { fail .InvalidVia { at: sb_start } }
+
+    // Parse sent-by `host [ COLON port ]` (supporting IPv6 `[::1]`)
+    let host: str = ""
+    let port: Option<u16> = .None
+    if bytes[ha] == 91u8 {
+        let close_b: Option<u64> = .None
+        for i in (ha + 1u64)..hb {
+            if bytes[i] == 93u8 {
+                close_b = .Some(i)
+                break
+            }
+        }
+        let .Some(cb) = close_b else { fail .InvalidVia { at: ha } }
+        if !is_valid_ipv6_inner(bytes, ha + 1u64, cb) { fail .InvalidVia { at: ha + 1u64 } }
+        host = slice_to_owned_str(bytes, ha, cb + 1u64)?
+        let (pa, pb) = trim_lws_range(bytes, cb + 1u64, hb)
+        if pa < pb {
+            if bytes[pa] != 58u8 { fail .InvalidVia { at: pa } }
+            let (pna2, pnb2) = trim_lws_range(bytes, pa + 1u64, pb)
+            let .Some(pv) = parse_u16_range(bytes, pna2, pnb2) else { fail .InvalidVia { at: pna2 } }
+            port = .Some(pv)
+        }
+    } else {
+        let colon: Option<u64> = .None
+        for i in ha..hb {
+            if bytes[i] == 58u8 {
+                colon = .Some(i)
+                break
+            }
+        }
+        if colon is .Some(cp) {
+            let (h0, h1) = trim_lws_range(bytes, ha, cp)
+            let (p0, p1) = trim_lws_range(bytes, cp + 1u64, hb)
+            if !is_valid_host_slice(bytes, h0, h1) { fail .InvalidVia { at: h0 } }
+            let .Some(pv) = parse_u16_range(bytes, p0, p1) else { fail .InvalidVia { at: p0 } }
+            host = slice_to_owned_str(bytes, h0, h1)?
+            port = .Some(pv)
+        } else {
+            if !is_valid_host_slice(bytes, ha, hb) { fail .InvalidVia { at: ha } }
+            host = slice_to_owned_str(bytes, ha, hb)?
+        }
+    }
+
+    let params: Vec<(str, Option<str>)> = parse_semi_params(bytes, semi_pos, b, true)?
+    Via { protocol_name, protocol_version, transport, host, port, params }
+}
+
+/// Parse a single `Via` header value.
+pub fn parse_via(value: str) -> Via fails { SipSdpError } {
+    let b: [u8] = value
+    if b.len() == 0u64 { fail .Empty }
+    parse_via_range(b, 0u64, b.len())?
+}
+
+/// Parse a comma-separated list of one or more `Via` entries from a single `Via` header value.
+pub fn parse_via_list(value: str) -> Vec<Via> fails { SipSdpError } {
+    let b: [u8] = value
+    if b.len() == 0u64 { fail .Empty }
+    let spans: Vec<(u64, u64)> = try {
+        split_comma_spans(b, 0u64, b.len())?
+    } catch {
+        SipSdpError.InvalidHeader { at } => fail .InvalidVia { at },
+        _ => fail .InvalidVia { at: 0u64 },
+    }
+    let out: Vec<Via> = Vec.with_capacity<Via>(spans.len())
+    for i in 0u64..spans.len() {
+        if spans.get_view(i) is .Some(sp) {
+            out.push(parse_via_range(b, sp.0, sp.1)?)
+        }
+    }
+    out
+}
+
+/// Format a `Via` entry into canonical RFC 3261 wire syntax.
+pub fn Via.format(v: Via) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str(v.protocol_name)
+    out.push_byte('/')
+    out.push_str(v.protocol_version)
+    out.push_byte('/')
+    out.push_str(v.transport)
+    out.push_byte(' ')
+    out.push_str(v.host)
+    if v.port is .Some(p) {
+        out.push_byte(':')
+        out.push_u64(p.to_u64())
+    }
+    for i in 0u64..v.params.len() {
+        if v.params.get_view(i) is .Some(param) {
+            out.push_byte(';')
+            out.push_str(param.0)
+            if param.1 is .Some(val) {
+                out.push_byte('=')
+                if param_val_needs_quotes(val) {
+                    write_quoted_str(val, mut out)
+                } else {
+                    out.push_str(val)
+                }
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// --- CSeq Header (RFC 3261 §20.16) ---
+
+/// Parsed RFC 3261 §20.16 `CSeq` header (`314159 INVITE`).
+@derive(Eq, Show)
+pub struct CSeq {
+    /// 32-bit unsigned sequence number (`0..=2^32-1`).
+    pub sequence: u32,
+    /// SIP method associated with this transaction.
+    pub method: SipMethod,
+}
+
+/// Parse a `CSeq` header value (`<uint32> LWS <METHOD>`).
+pub fn parse_cseq(value: str) -> CSeq fails { SipSdpError } {
+    let b: [u8] = value
+    let (a, end) = trim_lws_range(b, 0u64, b.len())
+    if a >= end { fail .InvalidCSeq { at: 0u64 } }
+    let sp: Option<u64> = .None
+    for i in a..end {
+        if is_lws_byte(b[i]) {
+            sp = .Some(i)
+            break
+        }
+    }
+    let .Some(spos) = sp else { fail .InvalidCSeq { at: a } }
+    let .Some(seq) = parse_u32_range(b, a, spos) else { fail .InvalidCSeq { at: a } }
+    let (ma, mb) = trim_lws_range(b, spos + 1u64, end)
+    if ma >= mb || !is_valid_token_range(b, ma, mb) { fail .InvalidCSeq { at: ma } }
+    let mstr: str = slice_to_owned_str(b, ma, mb)?
+    let method: SipMethod = SipMethod.parse(mstr)?
+    CSeq { sequence: seq, method }
+}
+
+/// Format a `CSeq` header value (`"<sequence> <METHOD>"`).
+pub fn CSeq.format(c: CSeq) -> str {
+    "${c.sequence} ${c.method.as_str()}"
+}
+
+// --- Contact, Route & Record-Route Headers ---
+
+/// Parsed RFC 3261 §20.10 `Contact` header: either wildcard `*` (unregister all bindings) or one or more `NameAddr` entries.
+@derive(Eq, Show)
+pub enum Contact {
+    /// `Contact: *` (RFC 3261 §10.2.2 unregister all contacts).
+    Wildcard,
+    /// One or more contact addresses with optional parameters (`;q=`, `;expires=`).
+    Addresses(Vec<NameAddr>),
+}
+
+/// Parse a comma-separated list of `NameAddr` entries (`Contact`, `Route`, `Record-Route`).
+pub fn parse_name_addr_list(value: str) -> Vec<NameAddr> fails { SipSdpError } {
+    let b: [u8] = value
+    let (a, end) = trim_lws_range(b, 0u64, b.len())
+    if a >= end { fail .InvalidNameAddr { at: 0u64 } }
+    let spans: Vec<(u64, u64)> = try {
+        split_comma_spans(b, a, end)?
+    } catch {
+        SipSdpError.InvalidHeader { at } => fail .InvalidNameAddr { at },
+        _ => fail .InvalidNameAddr { at: 0u64 },
+    }
+    let out: Vec<NameAddr> = Vec.with_capacity<NameAddr>(spans.len())
+    for i in 0u64..spans.len() {
+        if spans.get_view(i) is .Some(sp) {
+            out.push(parse_name_addr_range(b, sp.0, sp.1)?)
+        }
+    }
+    out
+}
+
+/// Format a slice of `NameAddr` entries separated by `", "`.
+pub fn format_name_addr_list(addrs: [NameAddr]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(addrs.len() * 48u64)
+    for i in 0u64..addrs.len() {
+        if i > 0u64 { out.push_str(", ") }
+        addrs[i].write_into(mut out)
+    }
+    out.to_str() ?? ""
+}
+
+/// Parse a `Contact` header value (supports `*` wildcard as well as one or more comma-separated `NameAddr` entries).
+pub fn parse_contact(value: str) -> Contact fails { SipSdpError } {
+    let b: [u8] = value
+    let (a, end) = trim_lws_range(b, 0u64, b.len())
+    if a >= end { fail .InvalidNameAddr { at: 0u64 } }
+    if end - a == 1u64 && b[a] == 42u8 {
+        return .Wildcard
+    }
+    .Addresses(parse_name_addr_list(value)?)
+}
+
+/// Format a `Contact` header value.
+pub fn Contact.format(c: Contact) -> str {
+    match c {
+        .Wildcard => "*",
+        .Addresses(addrs) => format_name_addr_list(addrs.view_of()),
+    }
+}
+
+/// Parse a `From` header value into a `NameAddr`.
+pub fn parse_from(value: str) -> NameAddr fails { SipSdpError } {
+    parse_name_addr(value)?
+}
+
+/// Parse a `To` header value into a `NameAddr`.
+pub fn parse_to(value: str) -> NameAddr fails { SipSdpError } {
+    parse_name_addr(value)?
+}
+
+/// Parse a `Route` or `Record-Route` header value into a list of `NameAddr` entries.
+pub fn parse_route_list(value: str) -> Vec<NameAddr> fails { SipSdpError } {
+    parse_name_addr_list(value)?
+}
+
+// --- Digest Authentication (RFC 3261 §22, RFC 2617 MD5, RFC 7616 SHA-256) ---
+
+/// Supported SIP Digest authentication hash algorithms (RFC 2617 & RFC 7616).
+@derive(Copy, Eq, Show)
+pub enum DigestAlgorithm {
+    /// Legacy RFC 2617 `MD5` (still widely deployed in SIP proxies/PBXs).
+    Md5,
+    /// RFC 2617 `MD5-sess`.
+    Md5Sess,
+    /// RFC 7616 `SHA-256`.
+    Sha256,
+    /// RFC 7616 `SHA-256-sess`.
+    Sha256Sess,
+}
+
+/// Canonical IANA token name of a `DigestAlgorithm`.
+pub fn DigestAlgorithm.as_str(a: DigestAlgorithm) -> str {
+    match a {
+        .Md5 => "MD5",
+        .Md5Sess => "MD5-sess",
+        .Sha256 => "SHA-256",
+        .Sha256Sess => "SHA-256-sess",
+    }
+}
+
+/// Parse a Digest algorithm token (case-insensitive: `MD5`, `MD5-sess`, `SHA-256`, `SHA-256-sess`).
+pub fn DigestAlgorithm.parse(s: str) -> DigestAlgorithm fails { SipSdpError } {
+    if str_eq_ignore_ascii_case(s, "md5") { return .Md5 }
+    if str_eq_ignore_ascii_case(s, "md5-sess") { return .Md5Sess }
+    if str_eq_ignore_ascii_case(s, "sha-256") { return .Sha256 }
+    if str_eq_ignore_ascii_case(s, "sha-256-sess") { return .Sha256Sess }
+    fail .UnsupportedAlgorithm
+}
+
+/// Parsed SIP Digest authentication challenge (`WWW-Authenticate`, `Proxy-Authenticate`)
+/// or credentials (`Authorization`, `Proxy-Authorization`).
+@derive(Eq, Show)
+pub struct DigestParams {
+    /// Authentication scheme token (normally `"Digest"`).
+    pub scheme: str,
+    pub realm: Option<str>,
+    pub domain: Option<str>,
+    pub nonce: Option<str>,
+    pub opaque: Option<str>,
+    pub stale: Option<bool>,
+    pub algorithm: Option<str>,
+    pub qop: Option<str>,
+    pub username: Option<str>,
+    pub uri: Option<str>,
+    pub response: Option<str>,
+    pub cnonce: Option<str>,
+    pub nc: Option<str>,
+    /// Additional unrecognized `key=value` auth parameters preserved in order.
+    pub extra: Vec<(str, str)>,
+}
+
+/// Construct an empty `DigestParams` with scheme `"Digest"`.
+pub fn DigestParams.empty() -> DigestParams {
+    DigestParams {
+        scheme: "Digest",
+        realm: .None,
+        domain: .None,
+        nonce: .None,
+        opaque: .None,
+        stale: .None,
+        algorithm: .None,
+        qop: .None,
+        username: .None,
+        uri: .None,
+        response: .None,
+        cnonce: .None,
+        nc: .None,
+        extra: Vec.new<(str, str)>(),
+    }
+}
+
+/// Parse an `Authorization`, `WWW-Authenticate`, `Proxy-Authenticate`, or `Proxy-Authorization` header value.
+pub fn parse_digest_auth(value: str) -> DigestParams fails { SipSdpError } {
+    let b: [u8] = value
+    let (a, end) = trim_lws_range(b, 0u64, b.len())
+    if a >= end { fail .InvalidAuth { at: 0u64 } }
+
+    // Scheme token (e.g. `Digest`)
+    let sp: u64 = a
+    while sp < end && !is_lws_byte(b[sp]) { sp += 1u64 }
+    if !is_valid_token_range(b, a, sp) { fail .InvalidAuth { at: a } }
+    let scheme: str = slice_to_owned_str(b, a, sp)?
+
+    let out: DigestParams = DigestParams.empty()
+    out.scheme = scheme
+
+    let cur: u64 = sp
+    while cur < end {
+        while cur < end && (is_lws_byte(b[cur]) || b[cur] == 44u8) { cur += 1u64 }
+        if cur >= end { break }
+
+        // Key token
+        let k0: u64 = cur
+        while cur < end && b[cur] != 61u8 && b[cur] != 44u8 && !is_lws_byte(b[cur]) {
+            cur += 1u64
+        }
+        let k1: u64 = cur
+        if !is_valid_token_range(b, k0, k1) { fail .InvalidAuth { at: k0 } }
+        while cur < end && is_lws_byte(b[cur]) { cur += 1u64 }
+        if cur >= end || b[cur] != 61u8 { fail .InvalidAuth { at: cur } }
+        cur += 1u64
+        while cur < end && is_lws_byte(b[cur]) { cur += 1u64 }
+        if cur >= end { fail .InvalidAuth { at: cur } }
+
+        let key: str = slice_to_owned_str(b, k0, k1)?
+        let val: str = ""
+        if b[cur] == 34u8 {
+            cur += 1u64
+            let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+            let closed: bool = false
+            while cur < end {
+                let ch: u8 = b[cur]
+                if ch == 92u8 {
+                    if cur + 1u64 >= end { fail .InvalidAuth { at: cur } }
+                    vb.push_byte(b[cur + 1u64])
+                    cur += 2u64
+                } else if ch == 34u8 {
+                    cur += 1u64
+                    closed = true
+                    break
+                } else {
+                    vb.push_byte(ch)
+                    cur += 1u64
+                }
+            }
+            if !closed { fail .InvalidAuth { at: cur } }
+            val = try { vb.to_str()? } catch { std.Malformed { at } => fail .InvalidUtf8 { at } }
+        } else {
+            let v0: u64 = cur
+            while cur < end && b[cur] != 44u8 && !is_lws_byte(b[cur]) {
+                cur += 1u64
+            }
+            if cur == v0 { fail .InvalidAuth { at: v0 } }
+            val = slice_to_owned_str(b, v0, cur)?
+        }
+
+        // Expect end or comma (after optional LWS)
+        while cur < end && is_lws_byte(b[cur]) { cur += 1u64 }
+        if cur < end && b[cur] != 44u8 { fail .InvalidAuth { at: cur } }
+
+        if str_eq_ignore_ascii_case(key, "realm") {
+            out.realm = .Some(val)
+        } else if str_eq_ignore_ascii_case(key, "domain") {
+            out.domain = .Some(val)
+        } else if str_eq_ignore_ascii_case(key, "nonce") {
+            out.nonce = .Some(val)
+        } else if str_eq_ignore_ascii_case(key, "opaque") {
+            out.opaque = .Some(val)
+        } else if str_eq_ignore_ascii_case(key, "stale") {
+            if str_eq_ignore_ascii_case(val, "true") {
+                out.stale = .Some(true)
+            } else if str_eq_ignore_ascii_case(val, "false") {
+                out.stale = .Some(false)
+            } else {
+                fail .InvalidAuth { at: k0 }
+            }
+        } else if str_eq_ignore_ascii_case(key, "algorithm") {
+            out.algorithm = .Some(val)
+        } else if str_eq_ignore_ascii_case(key, "qop") {
+            out.qop = .Some(val)
+        } else if str_eq_ignore_ascii_case(key, "username") {
+            out.username = .Some(val)
+        } else if str_eq_ignore_ascii_case(key, "uri") {
+            out.uri = .Some(val)
+        } else if str_eq_ignore_ascii_case(key, "response") {
+            out.response = .Some(val)
+        } else if str_eq_ignore_ascii_case(key, "cnonce") {
+            out.cnonce = .Some(val)
+        } else if str_eq_ignore_ascii_case(key, "nc") {
+            out.nc = .Some(val)
+        } else {
+            out.extra.push((key, val))
+        }
+    }
+
+    out
+}
+
+/// Append a comma-separated Digest param (quoted or unquoted).
+priv fn push_digest_param(mut out: std.bytes.Bytes, mut first: bool, key: str, val: str, quote: bool) {
+    if !first { out.push_str(", ") } else { out.push_byte(' ') }
+    first = false
+    out.push_str(key)
+    out.push_byte('=')
+    if quote {
+        write_quoted_str(val, mut out)
+    } else {
+        out.push_str(val)
+    }
+}
+
+/// Format `DigestParams` into canonical RFC 3261 / RFC 7616 header syntax.
+pub fn DigestParams.format(d: DigestParams) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str(d.scheme)
+    let first: bool = true
+    if d.username is .Some(v) { push_digest_param(mut out, mut first, "username", v, true) }
+    if d.realm is .Some(v) { push_digest_param(mut out, mut first, "realm", v, true) }
+    if d.domain is .Some(v) { push_digest_param(mut out, mut first, "domain", v, true) }
+    if d.nonce is .Some(v) { push_digest_param(mut out, mut first, "nonce", v, true) }
+    if d.uri is .Some(v) { push_digest_param(mut out, mut first, "uri", v, true) }
+    if d.response is .Some(v) { push_digest_param(mut out, mut first, "response", v, true) }
+    if d.opaque is .Some(v) { push_digest_param(mut out, mut first, "opaque", v, true) }
+    if d.stale is .Some(st) {
+        push_digest_param(mut out, mut first, "stale", if st { "true" } else { "false" }, false)
+    }
+    if d.algorithm is .Some(v) { push_digest_param(mut out, mut first, "algorithm", v, false) }
+    if d.qop is .Some(v) {
+        // Challenges list comma-separated options in quotes; single token can be quoted or token.
+        let needs_q: bool = v.contains(",") || v.contains(" ")
+        push_digest_param(mut out, mut first, "qop", v, needs_q)
+    }
+    if d.nc is .Some(v) { push_digest_param(mut out, mut first, "nc", v, false) }
+    if d.cnonce is .Some(v) { push_digest_param(mut out, mut first, "cnonce", v, true) }
+    for i in 0u64..d.extra.len() {
+        if d.extra.get_view(i) is .Some(pair) {
+            push_digest_param(mut out, mut first, pair.0, pair.1, true)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Hash UTF-8 bytes with MD5 or SHA-256 and return lowercase hex string.
+priv fn digest_hash_hex(alg: DigestAlgorithm, data: [u8]) -> str {
+    match alg {
+        .Md5 | .Md5Sess => {
+            let dig: [u8; 16] = std.crypto.md5(data)
+            bytes_to_lower_hex(dig)
+        },
+        .Sha256 | .Sha256Sess => {
+            let dig: [u8; 32] = std.crypto.sha256(data)
+            bytes_to_lower_hex(dig)
+        },
+    }
+}
+
+/// Named inputs for computing an RFC 2617 (MD5 / MD5-sess) or RFC 7616 (SHA-256 / SHA-256-sess)
+/// SIP Digest `response` digest without risk of swapping positional string arguments.
+@derive(Eq, Show)
+pub struct DigestInput {
+    pub algorithm: DigestAlgorithm,
+    pub username: str,
+    pub realm: str,
+    pub password: str,
+    pub method: str,
+    pub uri: str,
+    pub nonce: str,
+    pub nc: Option<str> = .None,
+    pub cnonce: Option<str> = .None,
+    pub qop: Option<str> = .None,
+}
+
+/// Compute an RFC 2617 (MD5 / MD5-sess) or RFC 7616 (SHA-256 / SHA-256-sess) SIP Digest `response` hex digest.
+///
+/// - `qop: .None` uses legacy RFC 2069 mode: `H(HA1 ":" nonce ":" HA2)`.
+/// - `qop: .Some("auth")` uses RFC 2617/7616 mode: `H(HA1 ":" nonce ":" nc ":" cnonce ":" qop ":" HA2)`.
+/// - `qop: .Some("auth-int")` hashes `entity_body` into `HA2 = H(method ":" uri ":" H(entity_body))`.
+pub fn compute_digest_response_with_body(input: DigestInput, entity_body: [u8]) -> str fails { SipSdpError } {
+    let alg: DigestAlgorithm = input.algorithm
+    // HA1 = H(username:realm:password)
+    let a1_str: str = "${input.username}:${input.realm}:${input.password}"
+    let a1_bytes: [u8] = a1_str
+    let ha1: str = digest_hash_hex(alg, a1_bytes)
+    if alg is .Md5Sess | .Sha256Sess {
+        let .Some(cn) = input.cnonce else { fail .UnsupportedAlgorithm }
+        let sess_str: str = "${ha1}:${input.nonce}:${cn}"
+        let sess_bytes: [u8] = sess_str
+        ha1 = digest_hash_hex(alg, sess_bytes)
+    }
+
+    // HA2
+    let ha2: str = if input.qop is .Some(q) && str_eq_ignore_ascii_case(q, "auth-int") {
+        let body_hash: str = digest_hash_hex(alg, entity_body)
+        let a2_str: str = "${input.method}:${input.uri}:${body_hash}"
+        let a2_bytes: [u8] = a2_str
+        digest_hash_hex(alg, a2_bytes)
+    } else {
+        let a2_str: str = "${input.method}:${input.uri}"
+        let a2_bytes: [u8] = a2_str
+        digest_hash_hex(alg, a2_bytes)
+    }
+
+    // Final response
+    if input.qop is .Some(q) {
+        let .Some(nc_val) = input.nc else { fail .UnsupportedAlgorithm }
+        let .Some(cn_val) = input.cnonce else { fail .UnsupportedAlgorithm }
+        let resp_in: str = "${ha1}:${input.nonce}:${nc_val}:${cn_val}:${q}:${ha2}"
+        let resp_bytes: [u8] = resp_in
+        digest_hash_hex(alg, resp_bytes)
+    } else {
+        let resp_in: str = "${ha1}:${input.nonce}:${ha2}"
+        let resp_bytes: [u8] = resp_in
+        digest_hash_hex(alg, resp_bytes)
+    }
+}
+
+/// Compute an RFC 2617 (MD5 / MD5-sess) or RFC 7616 (SHA-256 / SHA-256-sess) SIP Digest `response` hex digest
+/// for `qop="auth"` or RFC 2069 (`qop: .None`).
+pub fn compute_digest_response(input: DigestInput) -> str fails { SipSdpError } {
+    let empty: [u8; 0] = []
+    compute_digest_response_with_body(input, empty)?
+}
+
+/// Alias for [[compute_digest_response]] computing RFC 2617 MD5 / MD5-sess or RFC 7616 SHA-256 / SHA-256-sess
+/// SIP Digest authentication responses using `std.crypto.md5` and `std.crypto.sha256`.
+pub fn compute_digest_response_md5_sha256(input: DigestInput) -> str fails { SipSdpError } {
+    compute_digest_response(input)?
+}
+
+/// Compute a Digest response directly from a parsed `DigestParams` (e.g. from `Authorization` / `WWW-Authenticate`)
+/// given `method` and `password`. Defaults `algorithm` to `MD5` when omitted (per RFC 3261 §22.4).
+pub fn DigestParams.compute_response(d: DigestParams, method: str, password: str) -> str fails { SipSdpError } {
+    let .Some(user) = d.username else { fail .UnsupportedAlgorithm }
+    let .Some(realm) = d.realm else { fail .UnsupportedAlgorithm }
+    let .Some(uri) = d.uri else { fail .UnsupportedAlgorithm }
+    let .Some(nonce) = d.nonce else { fail .UnsupportedAlgorithm }
+    let alg: DigestAlgorithm = match d.algorithm {
+        .Some(a) => DigestAlgorithm.parse(a)?,
+        .None => .Md5,
+    }
+    let inp: DigestInput = DigestInput {
+        algorithm: alg,
+        username: user.clone(),
+        realm: realm.clone(),
+        password: password.clone(),
+        method: method.clone(),
+        uri: uri.clone(),
+        nonce: nonce.clone(),
+        nc: d.nc.clone(),
+        cnonce: d.cnonce.clone(),
+        qop: d.qop.clone(),
+    }
+    compute_digest_response(inp)?
+}

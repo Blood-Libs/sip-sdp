@@ -1,0 +1,627 @@
+/// RFC 3261 SIP message parser (with LWS header unfolding and compact header form expansion),
+/// typed header accessors, RFC 3261 §8.2.6.2 response builder, SDP body bridge, and canonical formatter.
+namespace sip_sdp
+
+/// A parsed RFC 3261 SIP Request or Response message.
+@derive(Eq, Show)
+pub enum SipMessage {
+    /// SIP Request (`METHOD Request-URI SIP/2.0`).
+    Request {
+        pub method: SipMethod,
+        pub uri: SipUri,
+        pub version: SipVersion,
+        pub headers: Vec<SipHeader>,
+        pub body: Vec<u8>,
+    },
+    /// SIP Response (`SIP/2.0 Status-Code Reason-Phrase`).
+    Response {
+        pub version: SipVersion,
+        pub status_code: u16,
+        pub reason: str,
+        pub headers: Vec<SipHeader>,
+        pub body: Vec<u8>,
+    },
+}
+
+/// Standard RFC 3261 reason phrase for common SIP status codes.
+pub fn default_reason_phrase(status_code: u16) -> str {
+    match status_code {
+        100u16 => "Trying",
+        180u16 => "Ringing",
+        181u16 => "Call Is Being Forwarded",
+        182u16 => "Queued",
+        183u16 => "Session Progress",
+        200u16 => "OK",
+        202u16 => "Accepted",
+        301u16 => "Moved Permanently",
+        302u16 => "Moved Temporarily",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        407u16 => "Proxy Authentication Required",
+        408u16 => "Request Timeout",
+        415u16 => "Unsupported Media Type",
+        423u16 => "Interval Too Brief",
+        480u16 => "Temporarily Unavailable",
+        481u16 => "Call/Transaction Does Not Exist",
+        482u16 => "Loop Detected",
+        483u16 => "Too Many Hops",
+        486u16 => "Busy Here",
+        487u16 => "Request Terminated",
+        488u16 => "Not Acceptable Here",
+        500u16 => "Server Internal Error",
+        501u16 => "Not Implemented",
+        502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable",
+        504u16 => "Server Time-out",
+        600u16 => "Busy Everywhere",
+        603u16 => "Decline",
+        _ => "Unknown",
+    }
+}
+
+/// Parse an RFC 3261 SIP Request or Response from raw bytes.
+///
+/// Features:
+/// - Skips leading RFC 3261 §7.5 CRLF keepalive pings.
+/// - Unfolds multi-line LWS folded header values (RFC 3261 §7.3.1), collapsing `CRLF 1*(SP/HTAB)` to a single space.
+/// - Expands RFC 3261 §7.3.3 compact header names (`v`, `f`, `t`, `i`, `m`, `l`, `c`, `e`, `s`, `k`, `o`, `u`, `r`).
+/// - Enforces exact `Content-Length` framing and rejects conflicting or truncated payloads.
+pub fn parse_sip(bytes: [u8]) -> SipMessage fails { SipSdpError } {
+    let n: u64 = bytes.len()
+    let start: u64 = 0u64
+    while start < n {
+        if start + 1u64 < n && bytes[start] == 13u8 && bytes[start + 1u64] == 10u8 {
+            start += 2u64
+        } else if bytes[start] == 10u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    if start >= n { fail .Empty }
+
+    let pk: SipStartLinePeek = peek_start_line_at(bytes, start)?
+    let .Some(header_end) = pk.header_end else {
+        fail .InvalidHeader { at: n }
+    }
+
+    // Parse start-line owned fields
+    let version: SipVersion = SipVersion { major: pk.version_major, minor: pk.version_minor }
+
+    // Unfold headers between `pk.start_line_end` and the empty line preceding `header_end`
+    let headers: Vec<SipHeader> = Vec.new<SipHeader>()
+    let cur: u64 = pk.start_line_end
+    let has_cur_hdr: bool = false
+    let cur_name: str = ""
+    let cur_val: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    while cur < header_end {
+        let .Some((line_end, next_pos)) = find_line_bounds(bytes, cur) else {
+            fail .InvalidHeader { at: cur }
+        }
+        if line_end == cur {
+            // Reached header-terminating empty line
+            break
+        }
+        if is_lws_byte(bytes[cur]) {
+            if !has_cur_hdr { fail .InvalidHeader { at: cur } }
+            let (va, vb) = trim_lws_range(bytes, cur, line_end)
+            if va < vb {
+                if !cur_val.is_empty() {
+                    cur_val.push_byte(' ')
+                }
+                cur_val.push_bytes(bytes[va..vb])
+            }
+        } else {
+            if has_cur_hdr {
+                let val_str: str = try {
+                    cur_val.to_str()?
+                } catch {
+                    std.Malformed { at } => fail .InvalidUtf8 { at },
+                }
+                headers.push(SipHeader { name: cur_name, value: val_str })
+                cur_val.clear()
+            }
+            let colon: Option<u64> = .None
+            for k in cur..line_end {
+                if bytes[k] == 58u8 {
+                    colon = .Some(k)
+                    break
+                }
+            }
+            let .Some(cpos) = colon else { fail .InvalidHeader { at: cur } }
+            let (na, nb) = trim_lws_range(bytes, cur, cpos)
+            if !is_valid_token_range(bytes, na, nb) { fail .InvalidHeader { at: cur } }
+            let raw_name: str = slice_to_owned_str(bytes, na, nb)?
+            cur_name = expand_compact_header_name(raw_name)
+            has_cur_hdr = true
+            let (va, vb) = trim_lws_range(bytes, cpos + 1u64, line_end)
+            if va < vb {
+                cur_val.push_bytes(bytes[va..vb])
+            }
+        }
+        cur = next_pos
+    }
+    if has_cur_hdr {
+        let val_str: str = try {
+            cur_val.to_str()?
+        } catch {
+            std.Malformed { at } => fail .InvalidUtf8 { at },
+        }
+        headers.push(SipHeader { name: cur_name, value: val_str })
+    }
+
+    // Slice body using declared Content-Length (or remaining bytes when absent)
+    let avail: u64 = n - header_end
+    let body_len: u64 = match pk.content_length {
+        .Some(cl) => {
+            if avail < cl {
+                fail .IncompleteFrame { expected: cl, found: avail }
+            }
+            cl
+        },
+        .None => avail,
+    }
+    let body: Vec<u8> = Vec.with_capacity<u8>(body_len)
+    for i in 0u64..body_len {
+        body.push(bytes[header_end + i])
+    }
+
+    match pk.kind {
+        .Request => {
+            let mstr: str = slice_to_owned_str(bytes, pk.method_start, pk.method_end)?
+            let method: SipMethod = SipMethod.parse(mstr)?
+            let uri: SipUri = parse_sip_uri_range(bytes, pk.target_start, pk.target_end)?
+            .Request { method, uri, version, headers, body }
+        },
+        .Response => {
+            let reason: str = slice_to_owned_str(bytes, pk.target_start, pk.target_end)?
+            .Response { version, status_code: pk.status_code, reason, headers, body }
+        },
+    }
+}
+
+/// Parse an RFC 3261 SIP message from a UTF-8 string.
+pub fn parse_sip_str(s: str) -> SipMessage fails { SipSdpError } {
+    let b: [u8] = s
+    parse_sip(b)?
+}
+
+// --- SipMessage Accessors & Typed Header Helpers ---
+
+/// Return the number of headers in `msg`.
+pub fn SipMessage.header_count(msg: SipMessage) -> u64 {
+    match msg {
+        .Request { headers, .. } => headers.len(),
+        .Response { headers, .. } => headers.len(),
+    }
+}
+
+/// Return the byte length of the body of `msg`.
+pub fn SipMessage.body_len(msg: SipMessage) -> u64 {
+    match msg {
+        .Request { body, .. } => body.len(),
+        .Response { body, .. } => body.len(),
+    }
+}
+
+/// Return an owned copy of the raw body bytes of `msg`.
+pub fn SipMessage.body_bytes(msg: SipMessage) -> Vec<u8> {
+    match msg {
+        .Request { body, .. } => body.clone(),
+        .Response { body, .. } => body.clone(),
+    }
+}
+
+/// Decode the message body as UTF-8 `str`.
+pub fn SipMessage.body_str(msg: SipMessage) -> str fails { SipSdpError } {
+    match msg {
+        .Request { body, .. } => slice_to_owned_str(body.view_of(), 0u64, body.len())?,
+        .Response { body, .. } => slice_to_owned_str(body.view_of(), 0u64, body.len())?,
+    }
+}
+
+priv fn find_header_in(hdrs: [SipHeader], name: str) -> Option<str> {
+    let target: str = expand_compact_header_name(name)
+    for i in 0u64..hdrs.len() {
+        let h_name: str = expand_compact_header_name(hdrs[i].name)
+        if str_eq_ignore_ascii_case(h_name, target) {
+            return .Some(hdrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn collect_headers_in(hdrs: [SipHeader], name: str) -> Vec<str> {
+    let target: str = expand_compact_header_name(name)
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0u64..hdrs.len() {
+        let h_name: str = expand_compact_header_name(hdrs[i].name)
+        if str_eq_ignore_ascii_case(h_name, target) {
+            out.push(hdrs[i].value.clone())
+        }
+    }
+    out
+}
+
+/// Return the first header value matching `name` (case-insensitive, also matching compact aliases).
+pub fn SipMessage.get_header(msg: SipMessage, name: str) -> Option<str> {
+    match msg {
+        .Request { headers, .. } => find_header_in(headers.view_of(), name),
+        .Response { headers, .. } => find_header_in(headers.view_of(), name),
+    }
+}
+
+/// Return all header values matching `name` (case-insensitive, also matching compact aliases) in order.
+pub fn SipMessage.get_headers(msg: SipMessage, name: str) -> Vec<str> {
+    match msg {
+        .Request { headers, .. } => collect_headers_in(headers.view_of(), name),
+        .Response { headers, .. } => collect_headers_in(headers.view_of(), name),
+    }
+}
+
+/// Parse all `Via` entries in order across multiple `Via` headers and comma-separated values.
+pub fn SipMessage.via_headers(msg: SipMessage) -> Vec<Via> fails { SipSdpError } {
+    let vals: Vec<str> = msg.get_headers("Via")
+    let out: Vec<Via> = Vec.new<Via>()
+    for i in 0u64..vals.len() {
+        if vals.get_view(i) is .Some(v) {
+            let parsed: Vec<Via> = parse_via_list(v)?
+            for item in move parsed {
+                out.push(move item)
+            }
+        }
+    }
+    out
+}
+
+/// Parse the `From` header as `NameAddr`.
+pub fn SipMessage.from_header(msg: SipMessage) -> Option<NameAddr> fails { SipSdpError } {
+    let .Some(v) = msg.get_header("From") else { return .None }
+    .Some(parse_from(v)?)
+}
+
+/// Parse the `To` header as `NameAddr`.
+pub fn SipMessage.to_header(msg: SipMessage) -> Option<NameAddr> fails { SipSdpError } {
+    let .Some(v) = msg.get_header("To") else { return .None }
+    .Some(parse_to(v)?)
+}
+
+/// Return the `Call-ID` header value if present.
+pub fn SipMessage.call_id(msg: SipMessage) -> Option<str> {
+    msg.get_header("Call-ID")
+}
+
+/// Parse the `CSeq` header.
+pub fn SipMessage.cseq(msg: SipMessage) -> Option<CSeq> fails { SipSdpError } {
+    let .Some(v) = msg.get_header("CSeq") else { return .None }
+    .Some(parse_cseq(v)?)
+}
+
+/// Parse `Max-Forwards` header as `u32`.
+pub fn SipMessage.max_forwards(msg: SipMessage) -> Option<u32> fails { SipSdpError } {
+    let .Some(v) = msg.get_header("Max-Forwards") else { return .None }
+    let b: [u8] = v
+    let (a, end) = trim_lws_range(b, 0u64, b.len())
+    let .Some(n) = parse_u32_range(b, a, end) else { fail .InvalidHeader { at: 0u64 } }
+    .Some(n)
+}
+
+/// Parse the `Contact` header (`Contact.Wildcard` or `Contact.Addresses`).
+/// Combines multiple `Contact` header lines unless wildcard `*` is encountered.
+pub fn SipMessage.contact(msg: SipMessage) -> Option<Contact> fails { SipSdpError } {
+    let vals: Vec<str> = msg.get_headers("Contact")
+    if vals.is_empty() { return .None }
+    let all: Vec<NameAddr> = Vec.new<NameAddr>()
+    for i in 0u64..vals.len() {
+        if vals.get_view(i) is .Some(v) {
+            let c: Contact = parse_contact(v)?
+            match c {
+                .Wildcard => {
+                    if vals.len() == 1u64 { return .Some(.Wildcard) }
+                    fail .InvalidNameAddr { at: 0u64 }
+                },
+                .Addresses(addrs) => {
+                    for item in move addrs {
+                        all.push(move item)
+                    }
+                },
+            }
+        }
+    }
+    .Some(.Addresses(all))
+}
+
+/// Parse all `Route` header entries in order.
+pub fn SipMessage.routes(msg: SipMessage) -> Vec<NameAddr> fails { SipSdpError } {
+    let vals: Vec<str> = msg.get_headers("Route")
+    let out: Vec<NameAddr> = Vec.new<NameAddr>()
+    for i in 0u64..vals.len() {
+        if vals.get_view(i) is .Some(v) {
+            let parsed: Vec<NameAddr> = parse_route_list(v)?
+            for item in move parsed {
+                out.push(move item)
+            }
+        }
+    }
+    out
+}
+
+/// Parse all `Record-Route` header entries in order.
+pub fn SipMessage.record_routes(msg: SipMessage) -> Vec<NameAddr> fails { SipSdpError } {
+    let vals: Vec<str> = msg.get_headers("Record-Route")
+    let out: Vec<NameAddr> = Vec.new<NameAddr>()
+    for i in 0u64..vals.len() {
+        if vals.get_view(i) is .Some(v) {
+            let parsed: Vec<NameAddr> = parse_route_list(v)?
+            for item in move parsed {
+                out.push(move item)
+            }
+        }
+    }
+    out
+}
+
+/// Return the `Content-Type` header value if present.
+pub fn SipMessage.content_type(msg: SipMessage) -> Option<str> {
+    msg.get_header("Content-Type")
+}
+
+/// Parse the `Content-Length` header value as `u64`.
+pub fn SipMessage.content_length(msg: SipMessage) -> Option<u64> fails { SipSdpError } {
+    let .Some(v) = msg.get_header("Content-Length") else { return .None }
+    let b: [u8] = v
+    let (a, end) = trim_lws_range(b, 0u64, b.len())
+    let .Some(cl) = parse_u64_range(b, a, end) else { fail .InvalidContentLength { at: 0u64 } }
+    .Some(cl)
+}
+
+/// Parse the `WWW-Authenticate` Digest challenge header if present.
+pub fn SipMessage.www_authenticate(msg: SipMessage) -> Option<DigestParams> fails { SipSdpError } {
+    let .Some(v) = msg.get_header("WWW-Authenticate") else { return .None }
+    .Some(parse_digest_auth(v)?)
+}
+
+/// Parse the `Authorization` Digest credentials header if present.
+pub fn SipMessage.authorization(msg: SipMessage) -> Option<DigestParams> fails { SipSdpError } {
+    let .Some(v) = msg.get_header("Authorization") else { return .None }
+    .Some(parse_digest_auth(v)?)
+}
+
+/// Parse the `Proxy-Authenticate` Digest challenge header if present.
+pub fn SipMessage.proxy_authenticate(msg: SipMessage) -> Option<DigestParams> fails { SipSdpError } {
+    let .Some(v) = msg.get_header("Proxy-Authenticate") else { return .None }
+    .Some(parse_digest_auth(v)?)
+}
+
+/// Parse the `Proxy-Authorization` Digest credentials header if present.
+pub fn SipMessage.proxy_authorization(msg: SipMessage) -> Option<DigestParams> fails { SipSdpError } {
+    let .Some(v) = msg.get_header("Proxy-Authorization") else { return .None }
+    .Some(parse_digest_auth(v)?)
+}
+
+/// Bridge SIP -> SDP: parse `msg`'s body as an RFC 8866 `SessionDescription`.
+/// Fails with `.Empty` if the body is empty or with the corresponding SDP error if malformed.
+pub fn SipMessage.parse_sdp_body(msg: SipMessage) -> SessionDescription fails { SipSdpError } {
+    match msg {
+        .Request { body, .. } => {
+            if body.is_empty() { fail .Empty }
+            parse_sdp_bytes(body.view_of())?
+        },
+        .Response { body, .. } => {
+            if body.is_empty() { fail .Empty }
+            parse_sdp_bytes(body.view_of())?
+        },
+    }
+}
+
+// --- RFC 3261 §8.2.6.2 Response Builder ---
+
+priv fn build_response_headers(
+    req_hdrs: [SipHeader],
+    status_code: u16,
+    to_tag: Option<str>,
+    body_len: u64,
+) -> Vec<SipHeader> {
+    let out_hdrs: Vec<SipHeader> = Vec.with_capacity<SipHeader>(8u64)
+
+    // 1. Copy all Via headers in order
+    for i in 0u64..req_hdrs.len() {
+        let cname: str = expand_compact_header_name(req_hdrs[i].name)
+        if str_eq_ignore_ascii_case(cname, "via") {
+            out_hdrs.push(SipHeader { name: "Via", value: req_hdrs[i].value.clone() })
+        }
+    }
+
+    // 2. Copy Record-Route for 101..=299 responses
+    if status_code > 100u16 && status_code < 300u16 {
+        for i in 0u64..req_hdrs.len() {
+            let cname: str = expand_compact_header_name(req_hdrs[i].name)
+            if str_eq_ignore_ascii_case(cname, "record-route") {
+                out_hdrs.push(SipHeader { name: "Record-Route", value: req_hdrs[i].value.clone() })
+            }
+        }
+    }
+
+    // 3. Copy From
+    if find_header_in(req_hdrs, "From") is .Some(from_v) {
+        out_hdrs.push(SipHeader { name: "From", value: from_v })
+    }
+
+    // 4. Copy To (appending `;tag=<to_tag>` when requested and not already tagged)
+    if find_header_in(req_hdrs, "To") is .Some(to_v) {
+        let final_to: str = if to_tag is .Some(tag) {
+            let parsed_res: Result<NameAddr, SipSdpError> = try parse_to(to_v)
+            match parsed_res {
+                .Ok(na) => {
+                    if na.tag().is_some() {
+                        to_v
+                    } else {
+                        na.params.push(("tag", .Some(tag.clone())))
+                        na.format()
+                    }
+                },
+                .Err(_) => "${to_v};tag=${tag}",
+            }
+        } else {
+            to_v
+        }
+        out_hdrs.push(SipHeader { name: "To", value: final_to })
+    }
+
+    // 5. Copy Call-ID and CSeq
+    if find_header_in(req_hdrs, "Call-ID") is .Some(cid) {
+        out_hdrs.push(SipHeader { name: "Call-ID", value: cid })
+    }
+    if find_header_in(req_hdrs, "CSeq") is .Some(cs) {
+        out_hdrs.push(SipHeader { name: "CSeq", value: cs })
+    }
+
+    // 6. Recalculate exact Content-Length
+    out_hdrs.push(SipHeader { name: "Content-Length", value: "${body_len}" })
+    out_hdrs
+}
+
+/// Automatically construct an RFC 3261 SIP Response (`100 Trying`, `180 Ringing`, `200 OK`,
+/// `486 Busy Here`, etc.) from a SIP Request `req`.
+///
+/// Follows RFC 3261 §8.2.6.2 & §12.1.1:
+/// - Copies all `Via` headers in exact order.
+/// - Copies `Record-Route` headers for dialog-establishing `101..=299` responses.
+/// - Copies `From`, `To` (appending `;tag=<to_tag>` when provided and not already present), `Call-ID`, and `CSeq`.
+/// - Sets exact `Content-Length: <body.len()>`.
+pub fn build_sip_response(
+    req: SipMessage,
+    status_code: u16,
+    reason: str,
+    to_tag: Option<str>,
+    body: [u8],
+) -> SipMessage fails { SipSdpError } {
+    if status_code < 100u16 || status_code > 699u16 {
+        fail .InvalidStatusCode { at: 0u64 }
+    }
+    let (ver, out_hdrs): (SipVersion, Vec<SipHeader>) = match req {
+        .Request { version, headers, .. } => (version, build_response_headers(headers.view_of(), status_code, to_tag, body.len())),
+        .Response { .. } => fail .InvalidStartLine { at: 0u64 },
+    }
+
+    let out_body: Vec<u8> = Vec.with_capacity<u8>(body.len())
+    for i in 0u64..body.len() {
+        out_body.push(body[i])
+    }
+
+    let final_reason: str = if reason.is_empty() { default_reason_phrase(status_code) } else { reason.clone() }
+    .Response {
+        version: ver,
+        status_code,
+        reason: final_reason,
+        headers: out_hdrs,
+        body: out_body,
+    }
+}
+
+/// Build an RFC 3261 SIP Response carrying an `application/sdp` `SessionDescription` body
+/// (sets `Content-Type: application/sdp` and exact `Content-Length`).
+pub fn build_sip_response_with_sdp(
+    req: SipMessage,
+    status_code: u16,
+    reason: str,
+    to_tag: Option<str>,
+    sdp: SessionDescription,
+) -> SipMessage fails { SipSdpError } {
+    if status_code < 100u16 || status_code > 699u16 {
+        fail .InvalidStatusCode { at: 0u64 }
+    }
+    let sdp_bytes: Vec<u8> = format_sdp_bytes(sdp)
+    let (ver, base_hdrs): (SipVersion, Vec<SipHeader>) = match req {
+        .Request { version, headers, .. } => (version, build_response_headers(headers.view_of(), status_code, to_tag, sdp_bytes.len())),
+        .Response { .. } => fail .InvalidStartLine { at: 0u64 },
+    }
+    let new_hdrs: Vec<SipHeader> = Vec.with_capacity<SipHeader>(base_hdrs.len() + 1u64)
+    let inserted: bool = false
+    for h in move base_hdrs {
+        if !inserted && str_eq_ignore_ascii_case(h.name, "content-length") {
+            new_hdrs.push(SipHeader { name: "Content-Type", value: "application/sdp" })
+            inserted = true
+        }
+        new_hdrs.push(move h)
+    }
+    if !inserted {
+        new_hdrs.push(SipHeader { name: "Content-Type", value: "application/sdp" })
+    }
+    let final_reason: str = if reason.is_empty() { default_reason_phrase(status_code) } else { reason.clone() }
+    .Response {
+        version: ver,
+        status_code,
+        reason: final_reason,
+        headers: new_hdrs,
+        body: sdp_bytes,
+    }
+}
+
+// --- Canonical RFC 3261 Wire Formatter ---
+
+priv fn write_sip_headers_and_body(hdrs: [SipHeader], body: [u8], mut out: std.bytes.Bytes) {
+    let wrote_cl: bool = false
+    for i in 0u64..hdrs.len() {
+        let cname: str = expand_compact_header_name(hdrs[i].name)
+        if str_eq_ignore_ascii_case(cname, "content-length") {
+            if !wrote_cl {
+                out.push_str("Content-Length: ")
+                out.push_u64(body.len())
+                out.push_str("\r\n")
+                wrote_cl = true
+            }
+        } else {
+            out.push_str(hdrs[i].name)
+            out.push_str(": ")
+            out.push_str(hdrs[i].value)
+            out.push_str("\r\n")
+        }
+    }
+    if !wrote_cl {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if body.len() > 0u64 {
+        out.push_bytes(body)
+    }
+}
+
+/// Serialize a `SipMessage` into canonical RFC 3261 wire bytes with `\r\n` line endings
+/// and an exact `Content-Length` header matching `body.len()`.
+pub fn format_sip(msg: SipMessage) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    match msg {
+        .Request { method, uri, version, headers, body } => {
+            out.push_str(method.as_str())
+            out.push_byte(' ')
+            uri.write_into(mut out)
+            out.push_byte(' ')
+            out.push_str(version.format())
+            out.push_str("\r\n")
+            write_sip_headers_and_body(headers.view_of(), body.view_of(), mut out)
+        },
+        .Response { version, status_code, reason, headers, body } => {
+            out.push_str(version.format())
+            out.push_byte(' ')
+            out.push_u64(status_code.to_u64())
+            out.push_byte(' ')
+            out.push_str(reason)
+            out.push_str("\r\n")
+            write_sip_headers_and_body(headers.view_of(), body.view_of(), mut out)
+        },
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Format a `SipMessage` with a UTF-8 body into a canonical wire `str`.
+pub fn format_sip_str(msg: SipMessage) -> str fails { SipSdpError } {
+    let raw: Vec<u8> = format_sip(msg)
+    slice_to_owned_str(raw.view_of(), 0u64, raw.len())?
+}

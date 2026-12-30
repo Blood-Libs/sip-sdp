@@ -1,0 +1,1158 @@
+/// RFC 3261 SIP/SIPS URI (`SipUri`), `name-addr` / `addr-spec` (`NameAddr`),
+/// and zero-allocation start-line peeker (`peek_sip_start_line`) + TCP stream framer (`next_sip_frame`).
+namespace sip_sdp
+
+/// URI scheme for RFC 3261 SIP addresses (`sip:` or `sips:`).
+@derive(Copy, Eq, Show)
+pub enum SipScheme {
+    /// Standard `sip:` URI (UDP/TCP/WS).
+    Sip,
+    /// Secure `sips:` URI (TLS/WSS).
+    Sips,
+}
+
+/// Canonical lowercase scheme name (`"sip"` or `"sips"`).
+@inline
+pub fn SipScheme.as_str(s: SipScheme) -> str {
+    match s {
+        .Sip => "sip",
+        .Sips => "sips",
+    }
+}
+
+/// Parsed RFC 3261 §19.1 `SIP-URI` / `SIPS-URI`.
+///
+/// Format: `sip[s]:[user[:password]@]host[:port][;pname[=pvalue]...][?hname=hvalue[&...]]`
+/// Supports IPv4, bracketed IPv6 (`[::1]`), hostnames, and arbitrary URI parameters & headers
+/// (e.g., `transport=udp|tcp|tls|ws`, `lr`, `maddr`, `ttl`, `user=phone`).
+@derive(Eq, Show)
+pub struct SipUri {
+    /// `sip` or `sips`.
+    pub scheme: SipScheme,
+    /// Optional user part before `@`.
+    pub user: Option<str>,
+    /// Optional password part after `user:` (deprecated by RFC 3261 §19.1.2, preserved losslessly).
+    pub password: Option<str>,
+    /// Hostname, IPv4 literal, or bracketed IPv6 reference (e.g. `"[::1]"`).
+    pub host: str,
+    /// Optional UDP/TCP/TLS port (`0..=65535`).
+    pub port: Option<u16>,
+    /// Ordered `;key[=value]` URI parameters (`lr` has `.None` value).
+    pub params: Vec<(str, Option<str>)>,
+    /// Ordered `?hname=hvalue&...` URI headers.
+    pub headers: Vec<(str, str)>,
+}
+
+/// Parsed RFC 3261 `name-addr` or bare `addr-spec` with header parameters
+/// (used by `From`, `To`, `Contact`, `Route`, `Record-Route`, `Refer-To`).
+///
+/// Examples:
+/// - `"Alice Smith" <sip:alice@atlanta.com>;tag=1928301774`
+/// - `<sips:bob@biloxi.com;transport=tls>;tag=a6c85cf`
+/// - `sip:carol@chicago.com;tag=xyz` (`;tag=xyz` attaches to `NameAddr.params` per RFC 3261 §20!)
+@derive(Eq, Show)
+pub struct NameAddr {
+    /// Optional human-readable display name (unquoted / unescaped).
+    pub display_name: Option<str>,
+    /// Underlying SIP/SIPS URI.
+    pub uri: SipUri,
+    /// Ordered header parameters (`;tag=...`, `;q=...`, `;expires=...`).
+    pub params: Vec<(str, Option<str>)>,
+}
+
+/// Construct a minimal `SipUri` with `scheme`, optional `user`, and `host`.
+pub fn SipUri.new(scheme: SipScheme, user: Option<str>, host: str) -> SipUri {
+    SipUri {
+        scheme,
+        user: user.clone(),
+        password: .None,
+        host: host.clone(),
+        port: .None,
+        params: Vec.new<(str, Option<str>)>(),
+        headers: Vec.new<(str, str)>(),
+    }
+}
+
+/// True iff `u.host` is a bracketed IPv6 literal (`[...]`).
+pub fn SipUri.is_ipv6(u: SipUri) -> bool {
+    let b: [u8] = u.host
+    b.len() >= 4u64 && b[0u64] == 91u8 && b[b.len() - 1u64] == 93u8
+}
+
+/// Look up the first URI parameter value matching `name` (case-insensitive per RFC 3261 §19.1.4).
+/// Returns `.None` if absent or valueless (use `has_param` to detect valueless flags like `lr`).
+pub fn SipUri.get_param(u: SipUri, name: str) -> Option<str> {
+    for i in 0u64..u.params.len() {
+        if u.params.get_view(i) is .Some(p) {
+            if str_eq_ignore_ascii_case(p.0, name) {
+                if p.1 is .Some(v) {
+                    return .Some(v.clone())
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// True iff URI parameter `name` is present (case-insensitive), whether valueless (e.g. `lr`) or valued.
+pub fn SipUri.has_param(u: SipUri, name: str) -> bool {
+    for i in 0u64..u.params.len() {
+        if u.params.get_view(i) is .Some(p) {
+            if str_eq_ignore_ascii_case(p.0, name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Value of `;transport=...` URI parameter if present.
+pub fn SipUri.transport(u: SipUri) -> Option<str> {
+    u.get_param("transport")
+}
+
+/// True iff the loose-routing `;lr` URI parameter is present.
+pub fn SipUri.is_lr(u: SipUri) -> bool {
+    u.has_param("lr")
+}
+
+/// Look up the first `?header=value` entry matching `name` (case-insensitive).
+pub fn SipUri.get_header(u: SipUri, name: str) -> Option<str> {
+    for i in 0u64..u.headers.len() {
+        if u.headers.get_view(i) is .Some(h) {
+            if str_eq_ignore_ascii_case(h.0, name) {
+                return .Some(h.1.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Write canonical wire representation of `u` into `out`.
+pub fn SipUri.write_into(u: SipUri, mut out: std.bytes.Bytes) {
+    out.push_str(u.scheme.as_str())
+    out.push_byte(':')
+    if u.user is .Some(usr) {
+        out.push_str(usr)
+        if u.password is .Some(pw) {
+            out.push_byte(':')
+            out.push_str(pw)
+        }
+        out.push_byte('@')
+    }
+    // Wrap raw IPv6 address containing ':' if not already bracketed.
+    let hb: [u8] = u.host
+    let needs_brackets: bool = hb.len() > 0u64 && hb[0u64] != 91u8 && u.host.contains(":")
+    if needs_brackets { out.push_byte('[') }
+    out.push_str(u.host)
+    if needs_brackets { out.push_byte(']') }
+    if u.port is .Some(p) {
+        out.push_byte(':')
+        out.push_u64(p.to_u64())
+    }
+    for i in 0u64..u.params.len() {
+        if u.params.get_view(i) is .Some(param) {
+            out.push_byte(';')
+            out.push_str(param.0)
+            if param.1 is .Some(val) {
+                out.push_byte('=')
+                out.push_str(val)
+            }
+        }
+    }
+    for i in 0u64..u.headers.len() {
+        if u.headers.get_view(i) is .Some(hdr) {
+            out.push_byte(if i == 0u64 { '?' } else { '&' })
+            out.push_str(hdr.0)
+            out.push_byte('=')
+            out.push_str(hdr.1)
+        }
+    }
+}
+
+/// Format `u` as a canonical SIP/SIPS URI string.
+pub fn SipUri.format(u: SipUri) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    u.write_into(mut out)
+    out.to_str() ?? ""
+}
+
+/// Validate a non-bracketed hostname or IPv4 address slice in `bytes[lo..hi]`.
+priv fn is_valid_host_slice(bytes: [u8], lo: u64, hi: u64) -> bool {
+    if lo >= hi { return false }
+    // Must not begin or end with '-' or '.' (except trailing FQDN dot is sometimes allowed in DNS;
+    // reject leading '.' or '-' and consecutive "..").
+    if bytes[lo] == 46u8 || bytes[lo] == 45u8 { return false }
+    let prev_dot: bool = false
+    for i in lo..hi {
+        let ch: u8 = bytes[i]
+        let ok: bool = (ch >= 48u8 && ch <= 57u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 97u8 && ch <= 122u8)
+            || ch == 45u8
+            || ch == 46u8
+            || ch == 95u8
+        if !ok { return false }
+        if ch == 46u8 {
+            if prev_dot { return false }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    true
+}
+
+/// Validate an IPv6 address inside `[...]` (`bytes[lo..hi]` excludes brackets).
+priv fn is_valid_ipv6_inner(bytes: [u8], lo: u64, hi: u64) -> bool {
+    if hi - lo < 2u64 { return false }
+    let colons: u64 = 0u64
+    let consec_colons: u64 = 0u64
+    let double_colons: u64 = 0u64
+    for i in lo..hi {
+        let ch: u8 = bytes[i]
+        if ch == 58u8 {
+            colons += 1u64
+            consec_colons += 1u64
+            if consec_colons == 2u64 {
+                double_colons += 1u64
+                if double_colons > 1u64 { return false }
+            } else if consec_colons > 2u64 {
+                return false
+            }
+        } else if is_ascii_hex(ch) || ch == 46u8 {
+            consec_colons = 0u64
+        } else {
+            return false
+        }
+    }
+    colons >= 2u64
+}
+
+/// True iff `b` is printable non-whitespace ASCII allowed inside URI components (excluding CTL/SP).
+@inline
+priv fn is_uri_char(b: u8) -> bool {
+    b >= 33u8 && b <= 126u8
+}
+
+/// Parse a `SipUri` from `bytes[lo..hi]`.
+/// When `allow_params_headers` is `false` (bare `addr-spec` without `<...>`), stops before `;` after hostport.
+priv fn parse_sip_uri_range(bytes: [u8], lo: u64, hi: u64) -> SipUri fails { SipSdpError } {
+    if lo >= hi { fail .InvalidUri { at: lo } }
+    for i in lo..hi {
+        if !is_uri_char(bytes[i]) { fail .InvalidUri { at: i } }
+    }
+
+    // 1. Scheme (`sip:` or `sips:`, case-insensitive)
+    let scheme: SipScheme = .Sip
+    let pos: u64 = lo
+    if hi - lo >= 5u64 && slice_eq_lower(bytes, lo, lo + 5u64, "sips:") {
+        scheme = .Sips
+        pos = lo + 5u64
+    } else if hi - lo >= 4u64 && slice_eq_lower(bytes, lo, lo + 4u64, "sip:") {
+        scheme = .Sip
+        pos = lo + 4u64
+    } else {
+        fail .InvalidUri { at: lo }
+    }
+    if pos >= hi { fail .InvalidUri { at: pos } }
+
+    // 2. Locate first `?` (start of headers, if any)
+    let q_pos: u64 = hi
+    for i in pos..hi {
+        if bytes[i] == 63u8 {
+            q_pos = i
+            break
+        }
+    }
+
+    // 3. Locate `@` before `?` (RFC 3261: `@` cannot appear unescaped in hostport or uri-parameters)
+    let at_pos: Option<u64> = .None
+    for i in pos..q_pos {
+        if bytes[i] == 64u8 {
+            at_pos = .Some(i)
+            break
+        }
+    }
+
+    let user: Option<str> = .None
+    let password: Option<str> = .None
+    let host_start: u64 = pos
+    if at_pos is .Some(at_idx) {
+        if at_idx == pos { fail .InvalidUri { at: pos } }
+        // Optional `:password` inside userinfo
+        let colon_idx: Option<u64> = .None
+        for i in pos..at_idx {
+            if bytes[i] == 58u8 {
+                colon_idx = .Some(i)
+                break
+            }
+        }
+        if colon_idx is .Some(ci) {
+            if ci == pos { fail .InvalidUri { at: pos } }
+            user = .Some(slice_to_owned_str(bytes, pos, ci)?)
+            password = .Some(slice_to_owned_str(bytes, ci + 1u64, at_idx)?)
+        } else {
+            user = .Some(slice_to_owned_str(bytes, pos, at_idx)?)
+        }
+        host_start = at_idx + 1u64
+    }
+    if host_start >= q_pos { fail .InvalidUri { at: host_start } }
+
+    // 4. Locate first `;` after `host_start` and before `q_pos` (end of hostport)
+    let semi_pos: u64 = q_pos
+    for i in host_start..q_pos {
+        if bytes[i] == 59u8 {
+            semi_pos = i
+            break
+        }
+    }
+
+    // 5. Parse hostport in `bytes[host_start..semi_pos]`
+    let host: str = ""
+    let port: Option<u16> = .None
+    if bytes[host_start] == 91u8 {
+        // Bracketed IPv6 literal `[...]`
+        let close_b: Option<u64> = .None
+        for i in (host_start + 1u64)..semi_pos {
+            if bytes[i] == 93u8 {
+                close_b = .Some(i)
+                break
+            }
+        }
+        let .Some(cb) = close_b else { fail .InvalidUri { at: host_start } }
+        if !is_valid_ipv6_inner(bytes, host_start + 1u64, cb) {
+            fail .InvalidUri { at: host_start + 1u64 }
+        }
+        host = slice_to_owned_str(bytes, host_start, cb + 1u64)?
+        let after_b: u64 = cb + 1u64
+        if after_b < semi_pos {
+            if bytes[after_b] != 58u8 { fail .InvalidUri { at: after_b } }
+            let .Some(p) = parse_u16_range(bytes, after_b + 1u64, semi_pos) else {
+                fail .InvalidUri { at: after_b + 1u64 }
+            }
+            port = .Some(p)
+        }
+    } else {
+        // Hostname or IPv4 + optional `:port`
+        let colon_pos: Option<u64> = .None
+        for i in host_start..semi_pos {
+            if bytes[i] == 58u8 {
+                colon_pos = .Some(i)
+                break
+            }
+        }
+        if colon_pos is .Some(cp) {
+            if !is_valid_host_slice(bytes, host_start, cp) { fail .InvalidUri { at: host_start } }
+            let .Some(p) = parse_u16_range(bytes, cp + 1u64, semi_pos) else {
+                fail .InvalidUri { at: cp + 1u64 }
+            }
+            host = slice_to_owned_str(bytes, host_start, cp)?
+            port = .Some(p)
+        } else {
+            if !is_valid_host_slice(bytes, host_start, semi_pos) { fail .InvalidUri { at: host_start } }
+            host = slice_to_owned_str(bytes, host_start, semi_pos)?
+        }
+    }
+
+    // 6. Parse `;uri-parameters` in `bytes[semi_pos..q_pos]`
+    let params: Vec<(str, Option<str>)> = Vec.new<(str, Option<str>)>()
+    let pcur: u64 = semi_pos
+    while pcur < q_pos {
+        // Skip `;`
+        pcur += 1u64
+        let next_s: u64 = q_pos
+        for i in pcur..q_pos {
+            if bytes[i] == 59u8 {
+                next_s = i
+                break
+            }
+        }
+        if next_s == pcur { fail .InvalidUri { at: pcur } }
+        let eq_pos: Option<u64> = .None
+        for i in pcur..next_s {
+            if bytes[i] == 61u8 {
+                eq_pos = .Some(i)
+                break
+            }
+        }
+        if eq_pos is .Some(ep) {
+            if ep == pcur { fail .InvalidUri { at: pcur } }
+            let k: str = slice_to_owned_str(bytes, pcur, ep)?
+            let v: str = slice_to_owned_str(bytes, ep + 1u64, next_s)?
+            params.push((k, .Some(v)))
+        } else {
+            let k: str = slice_to_owned_str(bytes, pcur, next_s)?
+            params.push((k, .None))
+        }
+        pcur = next_s
+    }
+
+    // 7. Parse `?headers` in `bytes[q_pos..hi]`
+    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    if q_pos < hi {
+        let hcur: u64 = q_pos + 1u64
+        if hcur >= hi { fail .InvalidUri { at: q_pos } }
+        while hcur < hi {
+            let next_a: u64 = hi
+            for i in hcur..hi {
+                if bytes[i] == 38u8 {
+                    next_a = i
+                    break
+                }
+            }
+            if next_a == hcur { fail .InvalidUri { at: hcur } }
+            let eq_pos: Option<u64> = .None
+            for i in hcur..next_a {
+                if bytes[i] == 61u8 {
+                    eq_pos = .Some(i)
+                    break
+                }
+            }
+            let .Some(ep) = eq_pos else { fail .InvalidUri { at: hcur } }
+            if ep == hcur { fail .InvalidUri { at: hcur } }
+            let hk: str = slice_to_owned_str(bytes, hcur, ep)?
+            let hv: str = slice_to_owned_str(bytes, ep + 1u64, next_a)?
+            headers.push((hk, hv))
+            hcur = if next_a < hi { next_a + 1u64 } else { hi }
+        }
+    }
+
+    SipUri { scheme, user, password, host, port, params, headers }
+}
+
+/// Parse an RFC 3261 `sip:` or `sips:` URI from raw bytes.
+pub fn parse_sip_uri_bytes(bytes: [u8]) -> SipUri fails { SipSdpError } {
+    if bytes.len() == 0u64 { fail .Empty }
+    parse_sip_uri_range(bytes, 0u64, bytes.len())?
+}
+
+/// Parse an RFC 3261 `sip:` or `sips:` URI from a string.
+pub fn parse_sip_uri(s: str) -> SipUri fails { SipSdpError } {
+    let b: [u8] = s
+    parse_sip_uri_bytes(b)?
+}
+
+// --- NameAddr Parser & Formatter (RFC 3261 §20) ---
+
+/// Look up the first header parameter value matching `name` (case-insensitive), e.g. `"tag"`.
+pub fn NameAddr.get_param(na: NameAddr, name: str) -> Option<str> {
+    for i in 0u64..na.params.len() {
+        if na.params.get_view(i) is .Some(p) {
+            if str_eq_ignore_ascii_case(p.0, name) {
+                if p.1 is .Some(v) {
+                    return .Some(v.clone())
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// Return the `;tag=` parameter of a `From` / `To` `NameAddr`, if present.
+pub fn NameAddr.tag(na: NameAddr) -> Option<str> {
+    na.get_param("tag")
+}
+
+/// Return `true` if `na` has parameter `name` (case-insensitive), valued or valueless.
+pub fn NameAddr.has_param(na: NameAddr, name: str) -> bool {
+    for i in 0u64..na.params.len() {
+        if na.params.get_view(i) is .Some(p) {
+            if str_eq_ignore_ascii_case(p.0, name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Parse semicolon-delimited header parameters from `bytes[lo..hi]` (`;k=v` or `;k` or `;k="quoted"`).
+priv fn parse_semi_params(bytes: [u8], lo: u64, hi: u64, err_kind_via: bool) -> Vec<(str, Option<str>)> fails { SipSdpError } {
+    let params: Vec<(str, Option<str>)> = Vec.new<(str, Option<str>)>()
+    let cur: u64 = lo
+    while cur < hi {
+        while cur < hi && is_lws_byte(bytes[cur]) { cur += 1u64 }
+        if cur >= hi { break }
+        if bytes[cur] != 59u8 {
+            if err_kind_via { fail .InvalidVia { at: cur } } else { fail .InvalidNameAddr { at: cur } }
+        }
+        cur += 1u64
+        while cur < hi && is_lws_byte(bytes[cur]) { cur += 1u64 }
+        if cur >= hi {
+            if err_kind_via { fail .InvalidVia { at: cur } } else { fail .InvalidNameAddr { at: cur } }
+        }
+        // Scan parameter name up to `=`, `;`, or LWS
+        let k_start: u64 = cur
+        while cur < hi && bytes[cur] != 61u8 && bytes[cur] != 59u8 && !is_lws_byte(bytes[cur]) {
+            cur += 1u64
+        }
+        let k_end: u64 = cur
+        if !is_valid_token_range(bytes, k_start, k_end) {
+            if err_kind_via { fail .InvalidVia { at: k_start } } else { fail .InvalidNameAddr { at: k_start } }
+        }
+        let key: str = slice_to_owned_str(bytes, k_start, k_end)?
+        while cur < hi && is_lws_byte(bytes[cur]) { cur += 1u64 }
+
+        if cur < hi && bytes[cur] == 61u8 {
+            cur += 1u64
+            while cur < hi && is_lws_byte(bytes[cur]) { cur += 1u64 }
+            if cur >= hi || bytes[cur] == 59u8 {
+                if err_kind_via { fail .InvalidVia { at: cur } } else { fail .InvalidNameAddr { at: cur } }
+            }
+            if bytes[cur] == 34u8 {
+                // Quoted parameter value
+                cur += 1u64
+                let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+                let closed: bool = false
+                while cur < hi {
+                    let ch: u8 = bytes[cur]
+                    if ch == 92u8 {
+                        if cur + 1u64 >= hi {
+                            if err_kind_via { fail .InvalidVia { at: cur } } else { fail .InvalidNameAddr { at: cur } }
+                        }
+                        vb.push_byte(bytes[cur + 1u64])
+                        cur += 2u64
+                    } else if ch == 34u8 {
+                        cur += 1u64
+                        closed = true
+                        break
+                    } else {
+                        vb.push_byte(ch)
+                        cur += 1u64
+                    }
+                }
+                if !closed {
+                    if err_kind_via { fail .InvalidVia { at: cur } } else { fail .InvalidNameAddr { at: cur } }
+                }
+                let val: str = try { vb.to_str()? } catch { std.Malformed { at } => fail .InvalidUtf8 { at } }
+                params.push((key, .Some(val)))
+            } else {
+                let v_start: u64 = cur
+                while cur < hi && bytes[cur] != 59u8 {
+                    cur += 1u64
+                }
+                let (vt0, vt1) = trim_lws_range(bytes, v_start, cur)
+                if vt0 >= vt1 {
+                    if err_kind_via { fail .InvalidVia { at: v_start } } else { fail .InvalidNameAddr { at: v_start } }
+                }
+                let val: str = slice_to_owned_str(bytes, vt0, vt1)?
+                params.push((key, .Some(val)))
+            }
+        } else {
+            params.push((key, .None))
+        }
+    }
+    params
+}
+
+/// Parse an RFC 3261 `name-addr` / `addr-spec` from `bytes[lo..hi]`.
+priv fn parse_name_addr_range(bytes: [u8], lo: u64, hi: u64) -> NameAddr fails { SipSdpError } {
+    let (a, b) = trim_lws_range(bytes, lo, hi)
+    if a >= b { fail .InvalidNameAddr { at: lo } }
+
+    // Find `<` outside quoted display-name.
+    let lt_pos: Option<u64> = .None
+    let in_quote: bool = false
+    let i: u64 = a
+    while i < b {
+        let ch: u8 = bytes[i]
+        if in_quote {
+            if ch == 92u8 {
+                if i + 1u64 >= b { fail .InvalidNameAddr { at: i } }
+                i += 2u64
+                continue
+            } else if ch == 34u8 {
+                in_quote = false
+            }
+            i += 1u64
+        } else {
+            if ch == 34u8 {
+                in_quote = true
+                i += 1u64
+            } else if ch == 60u8 {
+                lt_pos = .Some(i)
+                break
+            } else {
+                i += 1u64
+            }
+        }
+    }
+    if in_quote { fail .InvalidNameAddr { at: b } }
+
+    if lt_pos is .Some(lt) {
+        // `name-addr = [ display-name ] LAQUOT addr-spec RAQUOT *( SEMI generic-param )`
+        let display_name: Option<str> = .None
+        let (da, db) = trim_lws_range(bytes, a, lt)
+        if da < db {
+            if bytes[da] == 34u8 {
+                if db - da < 2u64 || bytes[db - 1u64] != 34u8 {
+                    fail .InvalidNameAddr { at: da }
+                }
+                let dbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(db - da)
+                let q: u64 = da + 1u64
+                let qend: u64 = db - 1u64
+                while q < qend {
+                    let ch: u8 = bytes[q]
+                    if ch == 92u8 {
+                        if q + 1u64 >= qend { fail .InvalidNameAddr { at: q } }
+                        dbuf.push_byte(bytes[q + 1u64])
+                        q += 2u64
+                    } else if ch == 34u8 {
+                        // Unescaped quote inside display name means junk after closing quote
+                        fail .InvalidNameAddr { at: q }
+                    } else {
+                        dbuf.push_byte(ch)
+                        q += 1u64
+                    }
+                }
+                let dn: str = try { dbuf.to_str()? } catch { std.Malformed { at } => fail .InvalidUtf8 { at: da + at } }
+                display_name = .Some(dn)
+            } else {
+                // Unquoted token display-name: collapse internal LWS to single space
+                let dbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(db - da)
+                let p: u64 = da
+                let prev_sp: bool = false
+                while p < db {
+                    let ch: u8 = bytes[p]
+                    if is_lws_byte(ch) {
+                        if !prev_sp {
+                            dbuf.push_byte(' ')
+                            prev_sp = true
+                        }
+                    } else {
+                        if !is_sip_token_byte(ch) { fail .InvalidNameAddr { at: p } }
+                        dbuf.push_byte(ch)
+                        prev_sp = false
+                    }
+                    p += 1u64
+                }
+                let dn: str = try { dbuf.to_str()? } catch { std.Malformed { at } => fail .InvalidUtf8 { at: da + at } }
+                display_name = .Some(dn)
+            }
+        }
+
+        // Find matching `>`
+        let gt_pos: Option<u64> = .None
+        for k in (lt + 1u64)..b {
+            if bytes[k] == 62u8 {
+                gt_pos = .Some(k)
+                break
+            }
+        }
+        let .Some(gt) = gt_pos else { fail .InvalidNameAddr { at: lt } }
+        let (ua, ub) = trim_lws_range(bytes, lt + 1u64, gt)
+        let uri: SipUri = parse_sip_uri_range(bytes, ua, ub)?
+        let params: Vec<(str, Option<str>)> = parse_semi_params(bytes, gt + 1u64, b, false)?
+        NameAddr { display_name, uri, params }
+    } else {
+        // Bare `addr-spec *( SEMI generic-param )`:
+        // Per RFC 3261 §20, without angle brackets any `;` after hostport belongs to header params, NOT URI params.
+        // Locate `@` first so userinfo `;` is not confused with header params.
+        let search_from: u64 = a
+        for k in a..b {
+            if bytes[k] == 64u8 {
+                search_from = k + 1u64
+                break
+            }
+        }
+        let semi_pos: u64 = b
+        for k in search_from..b {
+            if bytes[k] == 59u8 {
+                semi_pos = k
+                break
+            }
+        }
+        let (ua, ub) = trim_lws_range(bytes, a, semi_pos)
+        let uri: SipUri = parse_sip_uri_range(bytes, ua, ub)?
+        let params: Vec<(str, Option<str>)> = parse_semi_params(bytes, semi_pos, b, false)?
+        NameAddr { display_name: .None, uri, params }
+    }
+}
+
+/// Parse an RFC 3261 `name-addr` / `addr-spec` from raw bytes.
+pub fn parse_name_addr_bytes(bytes: [u8]) -> NameAddr fails { SipSdpError } {
+    if bytes.len() == 0u64 { fail .Empty }
+    parse_name_addr_range(bytes, 0u64, bytes.len())?
+}
+
+/// Parse an RFC 3261 `name-addr` / `addr-spec` from a string.
+pub fn parse_name_addr(s: str) -> NameAddr fails { SipSdpError } {
+    let b: [u8] = s
+    parse_name_addr_bytes(b)?
+}
+
+/// True iff `s` requires quoting as a parameter value (not a pure RFC 3261 token / host).
+priv fn param_val_needs_quotes(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 { return true }
+    for i in 0u64..b.len() {
+        let ch: u8 = b[i]
+        // Token chars plus IPv6 `[` `]` `:` are safe unquoted in SIP params (e.g. received=[::1]).
+        if !is_sip_token_byte(ch) && ch != 58u8 && ch != 91u8 && ch != 93u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Write a quoted RFC 3261 string escaping `"` and `\`.
+priv fn write_quoted_str(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let ch: u8 = b[i]
+        if ch == 34u8 || ch == 92u8 {
+            out.push_byte('\\')
+        }
+        out.push_byte(ch)
+    }
+    out.push_byte('"')
+}
+
+/// Write canonical wire representation of `na` into `out` (always using `<...>` so URI and header params round-trip losslessly).
+pub fn NameAddr.write_into(na: NameAddr, mut out: std.bytes.Bytes) {
+    if na.display_name is .Some(dn) {
+        write_quoted_str(dn, mut out)
+        out.push_byte(' ')
+    }
+    out.push_byte('<')
+    na.uri.write_into(mut out)
+    out.push_byte('>')
+    for i in 0u64..na.params.len() {
+        if na.params.get_view(i) is .Some(p) {
+            out.push_byte(';')
+            out.push_str(p.0)
+            if p.1 is .Some(v) {
+                out.push_byte('=')
+                if param_val_needs_quotes(v) {
+                    write_quoted_str(v, mut out)
+                } else {
+                    out.push_str(v)
+                }
+            }
+        }
+    }
+}
+
+/// Format `na` as an RFC 3261 `name-addr` string.
+pub fn NameAddr.format(na: NameAddr) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80u64)
+    na.write_into(mut out)
+    out.to_str() ?? ""
+}
+
+// --- Zero-Allocation Start-Line Peek & TCP Stream Framer ---
+
+/// Classification of a SIP start-line: Request vs Response.
+@derive(Copy, Eq, Show)
+pub enum SipStartKind {
+    /// Request-Line (`METHOD SP Request-URI SP SIP/2.0 CRLF`).
+    Request,
+    /// Status-Line (`SIP/2.0 SP Status-Code SP Reason-Phrase CRLF`).
+    Response,
+}
+
+/// Copy-only SIP method tag for zero-allocation start-line peeking.
+@derive(Copy, Eq, Show)
+pub enum SipMethodKind {
+    Invite,
+    Ack,
+    Bye,
+    Cancel,
+    Register,
+    Options,
+    Prack,
+    Subscribe,
+    Notify,
+    Publish,
+    Info,
+    Refer,
+    Message,
+    Update,
+    /// Valid RFC 3261 extension method token (span given by `method_start..method_end`).
+    Extension,
+}
+
+/// Zero-allocation result of peeking a SIP message's start-line and (when available) `Content-Length`.
+@derive(Eq, Show)
+pub struct SipStartLinePeek {
+    /// Request or Response.
+    pub kind: SipStartKind,
+    /// Recognized method kind for Requests, `.None` for Responses.
+    pub method: Option<SipMethodKind>,
+    /// Byte offset of method token start (`0` for Responses).
+    pub method_start: u64,
+    /// Byte offset of method token end (`0` for Responses).
+    pub method_end: u64,
+    /// Byte offset of Request-URI (Request) or Reason-Phrase (Response) start.
+    pub target_start: u64,
+    /// Byte offset of Request-URI (Request) or Reason-Phrase (Response) end.
+    pub target_end: u64,
+    /// Numeric SIP status code (`100..=699` for Responses, `0` for Requests).
+    pub status_code: u16,
+    /// Protocol major version (e.g. `2` for `SIP/2.0`).
+    pub version_major: u8,
+    /// Protocol minor version (e.g. `0` for `SIP/2.0`).
+    pub version_minor: u8,
+    /// Byte offset immediately following the start-line terminator (`\r\n` or `\n`).
+    pub start_line_end: u64,
+    /// Parsed `Content-Length` / `l` value if present in the header section.
+    pub content_length: Option<u64>,
+    /// Byte offset immediately following the empty line (`\r\n\r\n` or `\n\n`) terminating headers, if present.
+    pub header_end: Option<u64>,
+}
+
+/// Zero-allocation TCP stream framing verdict returned by `next_sip_frame`.
+@derive(Copy, Eq, Show)
+pub enum SipFrameScan {
+    /// One complete SIP message is present in `buf[frame_start..frame_end]`.
+    Complete {
+        /// First byte of the SIP start-line (skipping any RFC 3261 §7.5 leading CRLF keepalives).
+        pub frame_start: u64,
+        /// Byte offset immediately after the header-terminating empty line (`\r\n\r\n` or `\n\n`).
+        pub header_end: u64,
+        /// First byte of the message body (equal to `header_end`).
+        pub body_start: u64,
+        /// Body length in bytes (from `Content-Length` / `l`, or `0` when absent).
+        pub body_len: u64,
+        /// Exclusive end offset of the complete message (`body_start + body_len`).
+        pub frame_end: u64,
+        /// `true` iff a `Content-Length` / `l` header was explicitly present.
+        pub has_content_length: bool,
+    },
+    /// More bytes are required from the TCP stream before a full SIP message is available.
+    /// When headers are complete, `needed` gives the exact number of additional body bytes missing.
+    Incomplete { pub needed: Option<u64> },
+    /// The stream contains a syntactically invalid SIP start-line or header.
+    Invalid { pub error: SipSdpError },
+}
+
+/// Classify a SIP method slice `bytes[lo..hi]` with zero allocations (case-sensitive per RFC 3261 §7.1).
+@inline
+priv fn classify_method_kind(bytes: [u8], lo: u64, hi: u64) -> SipMethodKind {
+    let len: u64 = hi - lo
+    if len == 3u64 {
+        if slice_eq(bytes, lo, hi, "ACK") { return .Ack }
+        if slice_eq(bytes, lo, hi, "BYE") { return .Bye }
+    } else if len == 4u64 {
+        if slice_eq(bytes, lo, hi, "INFO") { return .Info }
+    } else if len == 5u64 {
+        if slice_eq(bytes, lo, hi, "PRACK") { return .Prack }
+        if slice_eq(bytes, lo, hi, "REFER") { return .Refer }
+    } else if len == 6u64 {
+        if slice_eq(bytes, lo, hi, "INVITE") { return .Invite }
+        if slice_eq(bytes, lo, hi, "CANCEL") { return .Cancel }
+        if slice_eq(bytes, lo, hi, "NOTIFY") { return .Notify }
+        if slice_eq(bytes, lo, hi, "UPDATE") { return .Update }
+    } else if len == 7u64 {
+        if slice_eq(bytes, lo, hi, "OPTIONS") { return .Options }
+        if slice_eq(bytes, lo, hi, "PUBLISH") { return .Publish }
+        if slice_eq(bytes, lo, hi, "MESSAGE") { return .Message }
+    } else if len == 8u64 {
+        if slice_eq(bytes, lo, hi, "REGISTER") { return .Register }
+    } else if len == 9u64 {
+        if slice_eq(bytes, lo, hi, "SUBSCRIBE") { return .Subscribe }
+    }
+    .Extension
+}
+
+/// Parse `SIP/<major>.<minor>` at `bytes[lo..hi]` with zero allocations.
+@inline
+priv fn parse_sip_version_range(bytes: [u8], lo: u64, hi: u64) -> Option<(u8, u8)> {
+    // Minimum `SIP/2.0` = 7 bytes
+    if hi - lo < 7u64 { return .None }
+    if !slice_eq_lower(bytes, lo, lo + 4u64, "sip/") { return .None }
+    let dot: Option<u64> = .None
+    for i in (lo + 4u64)..hi {
+        if bytes[i] == 46u8 {
+            dot = .Some(i)
+            break
+        }
+    }
+    let .Some(d) = dot else { return .None }
+    let .Some(maj) = parse_u8_range(bytes, lo + 4u64, d) else { return .None }
+    let .Some(min) = parse_u8_range(bytes, d + 1u64, hi) else { return .None }
+    .Some((maj, min))
+}
+
+/// Find end of line starting at `pos`: returns `.Some((content_end, next_line_start))` or `.None` if unterminated.
+@inline
+priv fn find_line_bounds(bytes: [u8], pos: u64) -> Option<(u64, u64)> {
+    let n: u64 = bytes.len()
+    let i: u64 = pos
+    while i < n {
+        if bytes[i] == 10u8 {
+            let content_end: u64 = if i > pos && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            return .Some((content_end, i + 1u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Scan SIP headers starting at `pos` with ZERO heap allocations to locate `header_end` and `Content-Length` / `l`.
+/// Supports LWS folded `Content-Length` values and rejects malformed or conflicting `Content-Length` headers.
+priv fn scan_headers_zero_alloc(bytes: [u8], pos: u64) -> (Option<u64>, Option<u64>) fails { SipSdpError } {
+    let cur: u64 = pos
+    let content_len: Option<u64> = .None
+    let in_cl_header: bool = false
+    let cl_digits_seen: bool = false
+    let cl_trailing_lws: bool = false
+    let cl_acc: u64 = 0u64
+    let cl_start_at: u64 = pos
+    let max_div10: u64 = std.u64.MAX / 10u64
+    let max_rem10: u64 = std.u64.MAX % 10u64
+
+    while cur < bytes.len() {
+        let .Some((line_end, next_pos)) = find_line_bounds(bytes, cur) else {
+            // Unterminated header line: headers incomplete
+            return (content_len, .None)
+        }
+        if line_end == cur {
+            // Empty line terminates headers!
+            if in_cl_header {
+                if !cl_digits_seen { fail .InvalidContentLength { at: cl_start_at } }
+                if content_len is .Some(prev) {
+                    if prev != cl_acc { fail .InvalidContentLength { at: cl_start_at } }
+                } else {
+                    content_len = .Some(cl_acc)
+                }
+            }
+            return (content_len, .Some(next_pos))
+        }
+
+        // LWS continuation line?
+        if is_lws_byte(bytes[cur]) {
+            if in_cl_header {
+                let (va, vb) = trim_lws_range(bytes, cur, line_end)
+                if va < vb {
+                    if cl_digits_seen {
+                        // RFC 3261 Content-Length is a single integer, cannot have whitespace-separated tokens
+                        fail .InvalidContentLength { at: va }
+                    }
+                    for k in va..vb {
+                        let ch: u8 = bytes[k]
+                        if !is_ascii_digit(ch) { fail .InvalidContentLength { at: k } }
+                        let d: u64 = (ch - 48u8).to_u64()
+                        if cl_acc > max_div10 || (cl_acc == max_div10 && d > max_rem10) {
+                            fail .InvalidContentLength { at: k }
+                        }
+                        cl_acc = cl_acc * 10u64 + d
+                        cl_digits_seen = true
+                    }
+                    cl_trailing_lws = true
+                }
+            }
+            cur = next_pos
+            continue
+        }
+
+        // Flush previous Content-Length header if any
+        if in_cl_header {
+            if !cl_digits_seen { fail .InvalidContentLength { at: cl_start_at } }
+            if content_len is .Some(prev) {
+                if prev != cl_acc { fail .InvalidContentLength { at: cl_start_at } }
+            } else {
+                content_len = .Some(cl_acc)
+            }
+            in_cl_header = false
+            cl_digits_seen = false
+            cl_trailing_lws = false
+            cl_acc = 0u64
+        }
+
+        // Find `:` in header line
+        let colon: Option<u64> = .None
+        for k in cur..line_end {
+            if bytes[k] == 58u8 {
+                colon = .Some(k)
+                break
+            }
+        }
+        let .Some(cpos) = colon else { fail .InvalidHeader { at: cur } }
+        let (na, nb) = trim_lws_range(bytes, cur, cpos)
+        if !is_valid_token_range(bytes, na, nb) {
+            fail .InvalidHeader { at: cur }
+        }
+
+        // Check for `Content-Length` or compact `l` (case-insensitive)
+        if slice_eq_lower(bytes, na, nb, "content-length") || slice_eq_lower(bytes, na, nb, "l") {
+            in_cl_header = true
+            cl_digits_seen = false
+            cl_trailing_lws = false
+            cl_acc = 0u64
+            cl_start_at = cpos + 1u64
+            let (va, vb) = trim_lws_range(bytes, cpos + 1u64, line_end)
+            if va < vb {
+                for k in va..vb {
+                    let ch: u8 = bytes[k]
+                    if !is_ascii_digit(ch) { fail .InvalidContentLength { at: k } }
+                    let d: u64 = (ch - 48u8).to_u64()
+                    if cl_acc > max_div10 || (cl_acc == max_div10 && d > max_rem10) {
+                        fail .InvalidContentLength { at: k }
+                    }
+                    cl_acc = cl_acc * 10u64 + d
+                    cl_digits_seen = true
+                }
+                let _ = cl_trailing_lws
+            }
+        }
+        cur = next_pos
+    }
+
+    // Reached end of buffer without header-terminating empty line
+    (content_len, .None)
+}
+
+/// Parse the SIP start-line starting at `pos` with zero heap allocations.
+priv fn peek_start_line_at(bytes: [u8], pos: u64) -> SipStartLinePeek fails { SipSdpError } {
+    if pos >= bytes.len() { fail .Empty }
+    let .Some((line_end, next_pos)) = find_line_bounds(bytes, pos) else {
+        fail .InvalidStartLine { at: pos }
+    }
+    if line_end == pos { fail .InvalidStartLine { at: pos } }
+
+    // Find first SP
+    let sp1: Option<u64> = .None
+    for i in pos..line_end {
+        if bytes[i] == 32u8 {
+            sp1 = .Some(i)
+            break
+        }
+    }
+    let .Some(s1) = sp1 else { fail .InvalidStartLine { at: pos } }
+    if s1 == pos { fail .InvalidStartLine { at: pos } }
+
+    // Response if first token starts with `SIP/` (case-insensitive)
+    if s1 - pos >= 4u64 && slice_eq_lower(bytes, pos, pos + 4u64, "sip/") {
+        let .Some((maj, min)) = parse_sip_version_range(bytes, pos, s1) else {
+            fail .InvalidVersion { at: pos }
+        }
+        let code_start: u64 = s1 + 1u64
+        if code_start + 3u64 > line_end { fail .InvalidStatusCode { at: code_start } }
+        let .Some(code) = parse_u16_range(bytes, code_start, code_start + 3u64) else {
+            fail .InvalidStatusCode { at: code_start }
+        }
+        if code < 100u16 || code > 699u16 { fail .InvalidStatusCode { at: code_start } }
+        let reason_start: u64 = code_start + 3u64
+        if reason_start < line_end {
+            if bytes[reason_start] != 32u8 { fail .InvalidStatusCode { at: reason_start } }
+            reason_start += 1u64
+        }
+        let (cl, hend) = scan_headers_zero_alloc(bytes, next_pos)?
+        SipStartLinePeek {
+            kind: .Response,
+            method: .None,
+            method_start: 0u64,
+            method_end: 0u64,
+            target_start: reason_start,
+            target_end: line_end,
+            status_code: code,
+            version_major: maj,
+            version_minor: min,
+            start_line_end: next_pos,
+            content_length: cl,
+            header_end: hend,
+        }
+    } else {
+        // Request-Line: `METHOD SP Request-URI SP SIP/x.y`
+        if !is_valid_token_range(bytes, pos, s1) { fail .InvalidToken { at: pos } }
+        let uri_start: u64 = s1 + 1u64
+        let sp2: Option<u64> = .None
+        for i in uri_start..line_end {
+            if bytes[i] == 32u8 {
+                sp2 = .Some(i)
+                break
+            }
+        }
+        let .Some(s2) = sp2 else { fail .InvalidStartLine { at: uri_start } }
+        if s2 == uri_start { fail .InvalidUri { at: uri_start } }
+        let .Some((maj, min)) = parse_sip_version_range(bytes, s2 + 1u64, line_end) else {
+            fail .InvalidVersion { at: s2 + 1u64 }
+        }
+        let mk: SipMethodKind = classify_method_kind(bytes, pos, s1)
+        let (cl, hend) = scan_headers_zero_alloc(bytes, next_pos)?
+        SipStartLinePeek {
+            kind: .Request,
+            method: .Some(mk),
+            method_start: pos,
+            method_end: s1,
+            target_start: uri_start,
+            target_end: s2,
+            status_code: 0u16,
+            version_major: maj,
+            version_minor: min,
+            start_line_end: next_pos,
+            content_length: cl,
+            header_end: hend,
+        }
+    }
+}
+
+/// Zero-allocation SIP start-line + `Content-Length` scanner for TCP/UDP message routing & framing.
+/// Identifies Request vs Response, method kind or status code, SIP version, and (when present)
+/// `Content-Length` and header end offset. Verified under `@budget(max_heap_allocs: 0)`.
+pub fn peek_sip_start_line(bytes: [u8]) -> SipStartLinePeek fails { SipSdpError } {
+    peek_start_line_at(bytes, 0u64)?
+}
+
+/// Zero-allocation RFC 3261 TCP stream framer scanning `\r\n\r\n` (or `\n\n`) and `Content-Length` / `l`.
+///
+/// Automatically skips leading RFC 3261 §7.5 CRLF keepalives before the start-line.
+/// Returns:
+/// - `.Complete { .. }` when a full SIP message (headers + declared body bytes) is buffered.
+/// - `.Incomplete { needed }` when more bytes are needed from the transport (with exact missing byte count once headers arrive).
+/// - `.Invalid { error }` when a malformed start-line, header, or conflicting `Content-Length` is detected.
+///
+/// Verified under `@budget(max_heap_allocs: 0)`.
+pub fn next_sip_frame(buf: [u8]) -> SipFrameScan {
+    let n: u64 = buf.len()
+    let start: u64 = 0u64
+    // Skip RFC 3261 §7.5 leading CRLF (or bare LF) keepalive pings
+    while start < n {
+        if start + 1u64 < n && buf[start] == 13u8 && buf[start + 1u64] == 10u8 {
+            start += 2u64
+        } else if buf[start] == 10u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    if start >= n {
+        return .Incomplete { needed: .None }
+    }
+    // Check if the start-line itself is even complete yet
+    if find_line_bounds(buf, start) is .None {
+        // Lone trailing '\r' or partial start-line waiting for '\n'
+        return .Incomplete { needed: .None }
+    }
+
+    let peek_res: Result<SipStartLinePeek, SipSdpError> = try peek_start_line_at(buf, start)
+    match peek_res {
+        .Err(e) => .Invalid { error: e },
+        .Ok(pk) => {
+            let .Some(hend) = pk.header_end else {
+                return .Incomplete { needed: .None }
+            }
+            let (body_len, has_cl): (u64, bool) = match pk.content_length {
+                .Some(cl) => (cl, true),
+                .None => (0u64, false),
+            }
+            let avail: u64 = n - hend
+            if avail < body_len {
+                .Incomplete { needed: .Some(body_len - avail) }
+            } else {
+                .Complete {
+                    frame_start: start,
+                    header_end: hend,
+                    body_start: hend,
+                    body_len,
+                    frame_end: hend + body_len,
+                    has_content_length: has_cl,
+                }
+            }
+        },
+    }
+}

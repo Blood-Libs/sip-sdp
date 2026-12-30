@@ -1,0 +1,198 @@
+/// Tests for RFC 8866 SDP + WebRTC SDP extensions (RFC 8445 ICE, RFC 8122 DTLS,
+/// RFC 8843 BUNDLE, RFC 5576 SSRC, RFC 4145 setup, RFC 8866 rtpmap/fmtp/direction/rtcp-mux)
+/// and `sdp_to_json`.
+namespace sip_sdp
+
+test "sdp: RFC 8866 §5 full session description (multicast c=, b=, t=/r=, z=, port_count, round-trip)" {
+    let raw: str = "v=0\r\no=jdoe 3724394400 3724394405 IN IP4 198.51.100.1\r\ns=SDP Seminar\r\ni=A Seminar on the session description protocol\r\nu=http://www.example.com/seminars/sdp.pdf\r\ne=j.doe@example.com (Jane Doe)\r\np=+1 617 555-6011\r\nc=IN IP4 233.252.0.1/127/2\r\nb=CT:1000\r\nb=AS:512\r\nt=3724394400 3724398000\r\nr=7d 1h 0 25h\r\nz=3724394400 -1h 3733808800 0\r\na=recvonly\r\nm=audio 49170 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\nm=video 51372/2 RTP/AVP 99\r\ni=Main video stream\r\nc=IN IP6 2001:db8::1/2\r\nb=TIAS:256000\r\na=rtpmap:99 h263-1998/90000\r\na=sendonly\r\n"
+
+    let sdp: SessionDescription = parse_sdp(raw)?
+    assert sdp.version == 0u8
+    assert sdp.origin.username == "jdoe"
+    assert sdp.origin.sess_id == "3724394400"
+    assert sdp.origin.sess_version == "3724394405"
+    assert sdp.origin.nettype == "IN"
+    assert sdp.origin.addrtype == "IP4"
+    assert sdp.origin.unicast_address == "198.51.100.1"
+    assert sdp.session_name == "SDP Seminar"
+    assert sdp.session_info == .Some("A Seminar on the session description protocol")
+    assert sdp.uri == .Some("http://www.example.com/seminars/sdp.pdf")
+    assert sdp.emails.len() == 1u64
+    assert sdp.phones.len() == 1u64
+
+    let .Some(sc) = sdp.connection else { assert false }
+    assert sc.address == "233.252.0.1"
+    assert sc.ttl == .Some(127u8)
+    assert sc.num_addresses == .Some(2u32)
+
+    assert sdp.bandwidths.len() == 2u64
+    assert sdp.bandwidths[0u64].bwtype == "CT"
+    assert sdp.bandwidths[0u64].bandwidth == 1000u64
+
+    assert sdp.timings.len() == 1u64
+    assert sdp.timings[0u64].start == 3724394400u64
+    assert sdp.timings[0u64].stop == 3724398000u64
+    assert sdp.timings[0u64].repeats.len() == 1u64
+    assert sdp.timings[0u64].repeats[0u64].interval == "7d"
+    assert sdp.timings[0u64].repeats[0u64].duration == "1h"
+    assert sdp.timings[0u64].repeats[0u64].offsets.len() == 2u64
+    assert sdp.time_zones == .Some("3724394400 -1h 3733808800 0")
+
+    // Direction inheritance & media override
+    assert sdp.direction() == .RecvOnly
+    assert sdp.media.len() == 2u64
+    assert media_direction(sdp, sdp.media[0u64]) == .RecvOnly
+    assert media_direction(sdp, sdp.media[1u64]) == .SendOnly
+
+    // Effective connection inheritance vs override
+    let .Some(eff0) = sdp.media[0u64].effective_connection(sdp) else { assert false }
+    assert eff0.address == "233.252.0.1"
+    let .Some(eff1) = sdp.media[1u64].effective_connection(sdp) else { assert false }
+    assert eff1.addrtype == "IP6"
+    assert eff1.address == "2001:db8::1"
+    assert eff1.ttl == .None
+    assert eff1.num_addresses == .Some(2u32)
+
+    assert sdp.media[1u64].port == 51372u16
+    assert sdp.media[1u64].port_count == .Some(2u16)
+    assert sdp.media[1u64].title == .Some("Main video stream")
+
+    // Exact lossless round-trip!
+    let formatted: str = format_sdp(sdp)
+    assert formatted == raw
+    assert parse_sdp(formatted)? == sdp
+}
+
+test "sdp: realistic WebRTC Offer (BUNDLE 0 1 2, Opus audio, VP8/H264 video, DataChannel, DTLS, ICE, SSRC)" {
+    let webrtc_offer: str = "v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1 2\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS stream0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111 0 8\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:4v9x\r\na=ice-pwd:superSecretIcePassword123456\r\na=fingerprint:sha-256 12:34:56:78:9A:BC:DE:F0:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:12:34:56:78:9A:BC:DE:F0\r\na=setup:actpass\r\na=mid:0\r\na=sendrecv\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=ssrc:2456789012 cname:webrtc-user@host\r\na=ssrc:2456789012 msid:stream0 audio0\r\na=candidate:842163049 1 udp 2122260223 192.168.1.50 56143 typ host generation 0 ufrag 4v9x network-id 1\r\na=candidate:842163049 1 udp 1686052607 203.0.113.5 56143 typ srflx raddr 192.168.1.50 rport 56143 generation 0\r\na=candidate:314159265 1 tcp 1518280447 198.51.100.9 9 typ host tcptype active generation 0\r\na=candidate:999999999 1 udp 41885439 198.51.100.88 49200 typ relay raddr 203.0.113.5 rport 56143 generation 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96 98\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:4v9x\r\na=ice-pwd:superSecretIcePassword123456\r\na=fingerprint:sha-256 12:34:56:78:9A:BC:DE:F0:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:12:34:56:78:9A:BC:DE:F0\r\na=setup:actpass\r\na=mid:1\r\na=sendonly\r\na=rtcp-mux\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:98 H264/90000\r\na=fmtp:98 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:4v9x\r\na=ice-pwd:superSecretIcePassword123456\r\na=fingerprint:sha-256 12:34:56:78:9A:BC:DE:F0:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:12:34:56:78:9A:BC:DE:F0\r\na=setup:actpass\r\na=mid:2\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n"
+
+    let sdp: SessionDescription = parse_sdp(webrtc_offer)?
+    assert sdp.media.len() == 3u64
+
+    // RFC 8843 BUNDLE group
+    let .Some(bmids) = sdp.bundle_mids()? else { assert false }
+    assert bmids.len() == 3u64
+    assert bmids[0u64] == "0"
+    assert bmids[1u64] == "1"
+    assert bmids[2u64] == "2"
+
+    // Audio section checks
+    let audio: MediaDescription = sdp.media[0u64].clone()
+    assert audio.media_type == "audio"
+    assert audio.proto == "UDP/TLS/RTP/SAVPF"
+    assert audio.mid() == .Some("0")
+    assert audio.has_rtcp_mux()
+    assert audio.ice_ufrag() == .Some("4v9x")
+    assert audio.ice_pwd() == .Some("superSecretIcePassword123456")
+    assert audio.setup_role()? == .Some(.Actpass)
+    assert media_direction(sdp, audio) == .SendRecv
+
+    let .Some(fp) = audio.fingerprint()? else { assert false }
+    assert fp.hash_alg == "sha-256"
+    assert fp.fingerprint.starts_with("12:34:56:78:9A")
+
+    let rtpmaps: Vec<RtpMap> = audio.rtpmaps()?
+    assert rtpmaps.len() == 3u64
+    assert rtpmaps[0u64] == RtpMap { payload_type: 111u8, encoding_name: "opus", clock_rate: 48000u32, channels: .Some(2u32) }
+    assert rtpmaps[1u64] == RtpMap { payload_type: 0u8, encoding_name: "PCMU", clock_rate: 8000u32, channels: .None }
+
+    let fmtps: Vec<Fmtp> = audio.fmtps()?
+    assert fmtps.len() == 1u64
+    assert fmtps[0u64].format == "111"
+    assert fmtps[0u64].params.len() == 2u64
+    assert fmtps[0u64].params[0u64] == ("minptime", .Some("10"))
+    assert fmtps[0u64].params[1u64] == ("useinbandfec", .Some("1"))
+
+    // RFC 5576 SSRC
+    let ssrcs: Vec<SsrcAttribute> = audio.ssrcs()?
+    assert ssrcs.len() == 2u64
+    assert ssrcs[0u64].ssrc_id == 2456789012u32
+    assert ssrcs[0u64].attribute == "cname"
+    assert ssrcs[0u64].value == .Some("webrtc-user@host")
+    assert ssrcs[1u64].attribute == "msid"
+    assert ssrcs[1u64].value == .Some("stream0 audio0")
+
+    // RFC 8445 ICE candidates (host, srflx, tcp active, relay)
+    let cands: Vec<IceCandidate> = audio.ice_candidates()?
+    assert cands.len() == 4u64
+    assert cands[0u64].typ == .Host
+    assert cands[0u64].ufrag == .Some("4v9x")
+    assert cands[0u64].generation == .Some(0u32)
+    assert cands[0u64].extensions.len() == 1u64
+    assert cands[0u64].extensions[0u64] == ("network-id", "1")
+    assert parse_ice_candidate(cands[0u64].format())? == cands[0u64]
+
+    assert cands[1u64].typ == .Srflx
+    assert cands[1u64].raddr == .Some("192.168.1.50")
+    assert cands[1u64].rport == .Some(56143u16)
+
+    assert cands[2u64].transport == "tcp"
+    assert cands[2u64].tcptype == .Some("active")
+
+    assert cands[3u64].typ == .Relay
+    assert cands[3u64].address == "198.51.100.88"
+    assert cands[3u64].port == 49200u16
+
+    // Video section checks
+    let video: MediaDescription = sdp.media[1u64].clone()
+    assert video.mid() == .Some("1")
+    assert media_direction(sdp, video) == .SendOnly
+    let vmaps: Vec<RtpMap> = video.rtpmaps()?
+    assert vmaps.len() == 2u64
+    assert vmaps[0u64].encoding_name == "VP8"
+    assert vmaps[1u64].encoding_name == "H264"
+    let vfmtps: Vec<Fmtp> = video.fmtps()?
+    assert vfmtps[0u64].params.len() == 3u64
+    assert vfmtps[0u64].params[2u64] == ("profile-level-id", .Some("42e01f"))
+
+    // DataChannel section checks
+    let dc: MediaDescription = sdp.media[2u64].clone()
+    assert dc.media_type == "application"
+    assert dc.proto == "UDP/DTLS/SCTP"
+    assert dc.fmts[0u64] == "webrtc-datachannel"
+    assert dc.mid() == .Some("2")
+
+    // Exact round-trip + JSON validation via std.json.decode
+    assert format_sdp(sdp) == webrtc_offer
+    let j: str = sdp_to_json(sdp)
+    let jv: std.json.Value = std.json.decode<std.json.Value>(j)?
+    assert jv.get_view("version") is .Some(v) && v.as_u64() == .Some(0u64)
+    assert jv.get_view("media") is .Some(ma) && ma.len() == 3u64
+}
+
+test "sdp: strict error handling for invalid SDP and WebRTC attributes" {
+    assert (try parse_sdp("")).is_err()
+    assert (try parse_sdp("v=1\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n")).is_err()
+    assert (try parse_sdp("o=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n")).is_err()
+    assert (try parse_sdp("v=0\r\ns=-\r\nt=0 0\r\n")).is_err()
+    assert (try parse_sdp("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\nt=0 0\r\n")).is_err()
+    assert (try parse_sdp("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\n")).is_err()
+    assert (try parse_sdp("v=0\r\nbadline\r\n")).is_err()
+    assert (try parse_sdp("v=0\r\no=- abc 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n")).is_err()
+
+    assert (try parse_rtpmap("128 opus/48000/2")).is_err()
+    assert (try parse_rtpmap("111 opus/0")).is_err()
+    assert (try parse_fingerprint("sha-256 ZZ:11")).is_err()
+    assert (try parse_fingerprint("sha-256 AA:B")).is_err()
+    assert (try parse_ice_candidate("f 1 udp 100 1.2.3.4 9999 typ unknown")).is_err()
+    assert (try parse_ice_candidate("f 1 udp 100 1.2.3.4 9999 typ host dangling")).is_err()
+    assert (try parse_setup_role("bogus")).is_err()
+    assert parse_setup_role("ACTIVE")? == .Active
+    assert parse_setup_role("passive")? == .Passive
+    assert parse_setup_role("holdconn")? == .Holdconn
+
+    // `candidate:` prefix accepted + prflx type + session-level fingerprint/ice-ufrag/ice-pwd
+    let prflx: IceCandidate = parse_ice_candidate("candidate:42 2 UDP 1853824767 198.51.100.77 54321 typ prflx raddr 10.0.0.2 rport 54321")?
+    assert prflx.foundation == "42"
+    assert prflx.component_id == 2u32
+    assert prflx.typ == .Prflx
+    assert prflx.raddr == .Some("10.0.0.2")
+    assert prflx.rport == .Some(54321u16)
+
+    let sess_sdp: SessionDescription = parse_sdp("v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=ice-ufrag:su1\r\na=ice-pwd:spwd12345678901234567890\r\na=fingerprint:sha-256 AA:BB:CC:DD\r\na=inactive\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")?
+    assert sess_sdp.ice_ufrag() == .Some("su1")
+    assert sess_sdp.ice_pwd() == .Some("spwd12345678901234567890")
+    assert sess_sdp.fingerprint()? == .Some(DtlsFingerprint { hash_alg: "sha-256", fingerprint: "AA:BB:CC:DD" })
+    assert sess_sdp.direction() == .Inactive
+    assert media_direction(sess_sdp, sess_sdp.media[0u64]) == .Inactive
+}

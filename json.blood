@@ -1,0 +1,269 @@
+/// RFC 8259 JSON serializers (`sip_to_json`, `sdp_to_json`) powered by `std.json.Writer`.
+namespace sip_sdp
+
+/// Write a `SipUri` object into `w`.
+priv fn write_uri_json(u: SipUri, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("raw", u.format())
+    w.field_str("scheme", u.scheme.as_str())
+    if u.user is .Some(usr) { w.field_str("user", usr) } else { w.field_null("user") }
+    if u.password is .Some(pw) { w.field_str("password", pw) } else { w.field_null("password") }
+    w.field_str("host", u.host)
+    if u.port is .Some(p) { w.field_u64("port", p.to_u64()) } else { w.field_null("port") }
+    w.key("params")
+    w.begin_array()
+    for i in 0u64..u.params.len() {
+        if u.params.get_view(i) is .Some(pair) {
+            w.begin_object()
+            w.field_str("name", pair.0)
+            if pair.1 is .Some(v) { w.field_str("value", v) } else { w.field_null("value") }
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.key("headers")
+    w.begin_array()
+    for i in 0u64..u.headers.len() {
+        if u.headers.get_view(i) is .Some(pair) {
+            w.begin_object()
+            w.field_str("name", pair.0)
+            w.field_str("value", pair.1)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Write an `SdpConnection` object into `w`.
+priv fn write_sdp_connection_json(c: SdpConnection, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("nettype", c.nettype)
+    w.field_str("addrtype", c.addrtype)
+    w.field_str("address", c.address)
+    if c.ttl is .Some(tv) { w.field_u64("ttl", tv.to_u64()) } else { w.field_null("ttl") }
+    if c.num_addresses is .Some(nv) { w.field_u64("num_addresses", nv.to_u64()) } else { w.field_null("num_addresses") }
+    w.end_object()
+}
+
+/// Write an `SdpAttribute` array into `w`.
+priv fn write_sdp_attrs_json(attrs: [SdpAttribute], mut w: std.json.Writer) {
+    w.begin_array()
+    for i in 0u64..attrs.len() {
+        w.begin_object()
+        w.field_str("name", attrs[i].name)
+        if attrs[i].value is .Some(v) { w.field_str("value", v) } else { w.field_null("value") }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Write a `SessionDescription` JSON object into `w`.
+priv fn write_sdp_json(sdp: SessionDescription, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("version", sdp.version.to_u64())
+
+    w.key("origin")
+    w.begin_object()
+    w.field_str("username", sdp.origin.username)
+    w.field_str("sess_id", sdp.origin.sess_id)
+    w.field_str("sess_version", sdp.origin.sess_version)
+    w.field_str("nettype", sdp.origin.nettype)
+    w.field_str("addrtype", sdp.origin.addrtype)
+    w.field_str("unicast_address", sdp.origin.unicast_address)
+    w.end_object()
+
+    w.field_str("session_name", sdp.session_name)
+    if sdp.session_info is .Some(si) { w.field_str("session_info", si) } else { w.field_null("session_info") }
+    if sdp.uri is .Some(u) { w.field_str("uri", u) } else { w.field_null("uri") }
+
+    w.key("emails")
+    w.begin_array()
+    for i in 0u64..sdp.emails.len() {
+        if sdp.emails.get_view(i) is .Some(em) { w.str(em) }
+    }
+    w.end_array()
+
+    w.key("phones")
+    w.begin_array()
+    for i in 0u64..sdp.phones.len() {
+        if sdp.phones.get_view(i) is .Some(ph) { w.str(ph) }
+    }
+    w.end_array()
+
+    w.key("connection")
+    if sdp.connection is .Some(c) { write_sdp_connection_json(c, mut w) } else { w.null() }
+
+    w.key("bandwidths")
+    w.begin_array()
+    for i in 0u64..sdp.bandwidths.len() {
+        if sdp.bandwidths.get_view(i) is .Some(bw) {
+            w.begin_object()
+            w.field_str("bwtype", bw.bwtype)
+            w.field_u64("bandwidth", bw.bandwidth)
+            w.end_object()
+        }
+    }
+    w.end_array()
+
+    w.key("timings")
+    w.begin_array()
+    for i in 0u64..sdp.timings.len() {
+        if sdp.timings.get_view(i) is .Some(tm) {
+            w.begin_object()
+            w.field_u64("start", tm.start)
+            w.field_u64("stop", tm.stop)
+            w.key("repeats")
+            w.begin_array()
+            for j in 0u64..tm.repeats.len() {
+                if tm.repeats.get_view(j) is .Some(rep) {
+                    w.begin_object()
+                    w.field_str("interval", rep.interval)
+                    w.field_str("duration", rep.duration)
+                    w.key("offsets")
+                    w.begin_array()
+                    for k in 0u64..rep.offsets.len() {
+                        if rep.offsets.get_view(k) is .Some(off) { w.str(off) }
+                    }
+                    w.end_array()
+                    w.end_object()
+                }
+            }
+            w.end_array()
+            w.end_object()
+        }
+    }
+    w.end_array()
+
+    if sdp.time_zones is .Some(tz) { w.field_str("time_zones", tz) } else { w.field_null("time_zones") }
+    w.field_str("direction", sdp.direction().as_str())
+
+    w.key("attributes")
+    write_sdp_attrs_json(sdp.attributes.view_of(), mut w)
+
+    w.key("media")
+    w.begin_array()
+    for i in 0u64..sdp.media.len() {
+        if sdp.media.get_view(i) is .Some(m) {
+            w.begin_object()
+            w.field_str("media_type", m.media_type)
+            w.field_u64("port", m.port.to_u64())
+            if m.port_count is .Some(pc) { w.field_u64("port_count", pc.to_u64()) } else { w.field_null("port_count") }
+            w.field_str("proto", m.proto)
+
+            w.key("fmts")
+            w.begin_array()
+            for j in 0u64..m.fmts.len() {
+                if m.fmts.get_view(j) is .Some(f) { w.str(f) }
+            }
+            w.end_array()
+
+            if m.title is .Some(ti) { w.field_str("title", ti) } else { w.field_null("title") }
+            w.key("connection")
+            if m.connection is .Some(mc) { write_sdp_connection_json(mc, mut w) } else { w.null() }
+
+            w.key("bandwidths")
+            w.begin_array()
+            for j in 0u64..m.bandwidths.len() {
+                if m.bandwidths.get_view(j) is .Some(bw) {
+                    w.begin_object()
+                    w.field_str("bwtype", bw.bwtype)
+                    w.field_u64("bandwidth", bw.bandwidth)
+                    w.end_object()
+                }
+            }
+            w.end_array()
+
+            if m.mid() is .Some(mid) { w.field_str("mid", mid) } else { w.field_null("mid") }
+            w.field_str("direction", media_direction(sdp, m).as_str())
+            w.field_bool("rtcp_mux", m.has_rtcp_mux())
+
+            w.key("attributes")
+            write_sdp_attrs_json(m.attributes.view_of(), mut w)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Serialize an RFC 8866 `SessionDescription` to compact RFC 8259 JSON via `std.json.Writer`.
+pub fn sdp_to_json(sdp: SessionDescription) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    write_sdp_json(sdp, mut w)
+    w.finish()
+}
+
+/// Write the common tail fields (call_id, content_type, headers, body, sdp) of a `SipMessage` into `w`.
+priv fn write_sip_tail_json(hdrs: [SipHeader], body: [u8], mut w: std.json.Writer) {
+    let cid: Option<str> = find_header_in(hdrs, "Call-ID")
+    let ct_opt: Option<str> = find_header_in(hdrs, "Content-Type")
+    if cid is .Some(c) { w.field_str("call_id", c) } else { w.field_null("call_id") }
+    if ct_opt is .Some(ct) { w.field_str("content_type", ct) } else { w.field_null("content_type") }
+
+    w.key("headers")
+    w.begin_array()
+    for i in 0u64..hdrs.len() {
+        w.begin_object()
+        w.field_str("name", hdrs[i].name)
+        w.field_str("value", hdrs[i].value)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.field_u64("body_len", body.len())
+    if body.len() == 0u64 {
+        w.field_str("body", "")
+        w.field_null("sdp")
+    } else {
+        if std.bytes.is_valid_utf8(body) {
+            let bstr: str = std.text.from_utf8_slice(body) ?? ""
+            w.field_str("body", bstr)
+        } else {
+            w.field_null("body")
+            w.field_str("body_hex", bytes_to_lower_hex(body))
+        }
+        let is_sdp_ct: bool = match ct_opt {
+            .Some(ct) => ct.starts_with("application/sdp") || ct.starts_with("APPLICATION/SDP"),
+            .None => false,
+        }
+        if is_sdp_ct {
+            let parsed_sdp: Result<SessionDescription, SipSdpError> = try parse_sdp_bytes(body)
+            match parsed_sdp {
+                .Ok(sdp) => {
+                    w.key("sdp")
+                    write_sdp_json(sdp, mut w)
+                },
+                .Err(_) => w.field_null("sdp"),
+            }
+        } else {
+            w.field_null("sdp")
+        }
+    }
+}
+
+/// Serialize an RFC 3261 `SipMessage` (including embedded parsed `sdp` when body is valid SDP)
+/// to compact RFC 8259 JSON via `std.json.Writer`.
+pub fn sip_to_json(msg: SipMessage) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    match msg {
+        .Request { method, uri, version, headers, body } => {
+            w.field_str("kind", "request")
+            w.field_str("method", method.as_str())
+            w.key("uri")
+            write_uri_json(uri, mut w)
+            w.field_str("version", version.format())
+            write_sip_tail_json(headers.view_of(), body.view_of(), mut w)
+        },
+        .Response { version, status_code, reason, headers, body } => {
+            w.field_str("kind", "response")
+            w.field_str("version", version.format())
+            w.field_u64("status_code", status_code.to_u64())
+            w.field_str("reason", reason)
+            write_sip_tail_json(headers.view_of(), body.view_of(), mut w)
+        },
+    }
+    w.end_object()
+    w.finish()
+}

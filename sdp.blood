@@ -1,0 +1,1317 @@
+/// RFC 8866 (obsoletes RFC 4566) SDP — Session Description Protocol parser, canonical writer,
+/// and typed WebRTC SDP attribute parsers:
+/// - RFC 8866 (`a=rtpmap`, `a=fmtp`, `a=sendrecv`/`sendonly`/`recvonly`/`inactive`, `a=rtcp-mux`)
+/// - RFC 8445 (`a=candidate` ICE candidates)
+/// - RFC 8122 (`a=fingerprint` DTLS)
+/// - RFC 8843 / RFC 5888 (`a=group:BUNDLE`, `a=mid`)
+/// - RFC 5576 (`a=ssrc`)
+/// - RFC 4145 (`a=setup`)
+namespace sip_sdp
+
+// --- Core RFC 8866 SDP AST ---
+
+/// RFC 8866 §5.2 Origin (`o=<username> <sess-id> <sess-version> <nettype> <addrtype> <unicast-address>`).
+@derive(Eq, Show)
+pub struct SdpOrigin {
+    pub username: str,
+    pub sess_id: str,
+    pub sess_version: str,
+    pub nettype: str,
+    pub addrtype: str,
+    pub unicast_address: str,
+}
+
+/// RFC 8866 §5.7 Connection Information (`c=<nettype> <addrtype> <address>[/<ttl>[/<num>]]`).
+@derive(Eq, Show)
+pub struct SdpConnection {
+    pub nettype: str,
+    pub addrtype: str,
+    pub address: str,
+    /// Optional IPv4 multicast TTL (`0..=255`).
+    pub ttl: Option<u8>,
+    /// Optional multicast address count.
+    pub num_addresses: Option<u32>,
+}
+
+/// RFC 8866 §5.8 Bandwidth Information (`b=<bwtype>:<bandwidth>`).
+@derive(Eq, Show)
+pub struct SdpBandwidth {
+    pub bwtype: str,
+    pub bandwidth: u64,
+}
+
+/// RFC 8866 §5.10 Repeat Times (`r=<repeat-interval> <active-duration> <offsets...>`).
+@derive(Eq, Show)
+pub struct SdpRepeat {
+    pub interval: str,
+    pub duration: str,
+    pub offsets: Vec<str>,
+}
+
+/// RFC 8866 §5.9 Timing (`t=<start-time> <stop-time>` plus attached `r=` repeats).
+@derive(Eq, Show)
+pub struct SdpTiming {
+    pub start: u64,
+    pub stop: u64,
+    pub repeats: Vec<SdpRepeat>,
+}
+
+/// RFC 8866 §5.13 Attribute (`a=<name>` or `a=<name>:<value>`).
+@derive(Eq, Show)
+pub struct SdpAttribute {
+    pub name: str,
+    pub value: Option<str>,
+}
+
+/// RFC 8866 §5.14 Media Description (`m=<media> <port>[/<count>] <proto> <fmt>...`).
+@derive(Eq, Show)
+pub struct MediaDescription {
+    /// Media type (`"audio"`, `"video"`, `"application"`, `"text"`, `"message"`, etc.).
+    pub media_type: str,
+    /// Transport port (`0..=65535`; `9` for WebRTC BUNDLE / discard).
+    pub port: u16,
+    /// Optional port count (`m=video 49170/2 RTP/AVP 31`).
+    pub port_count: Option<u16>,
+    /// Transport protocol (`"RTP/AVP"`, `"RTP/SAVP"`, `"UDP/TLS/RTP/SAVPF"`, `"UDP/DTLS/SCTP"`, etc.).
+    pub proto: str,
+    /// Ordered media format descriptors (RTP payload types or `"webrtc-datachannel"`).
+    pub fmts: Vec<str>,
+    /// Optional media-level `i=` title.
+    pub title: Option<str>,
+    /// Optional media-level `c=` connection information (overrides session `c=`).
+    pub connection: Option<SdpConnection>,
+    /// Media-level `b=` bandwidth lines.
+    pub bandwidths: Vec<SdpBandwidth>,
+    /// Optional deprecated `k=` encryption key preserved losslessly if present.
+    pub encryption_key: Option<str>,
+    /// Ordered media-level `a=` attributes.
+    pub attributes: Vec<SdpAttribute>,
+}
+
+/// Complete RFC 8866 SDP Session Description.
+@derive(Eq, Show)
+pub struct SessionDescription {
+    /// Protocol version (`v=0` required by RFC 8866 §5.1).
+    pub version: u8,
+    /// Session origin (`o=`).
+    pub origin: SdpOrigin,
+    /// Session name (`s=`).
+    pub session_name: str,
+    /// Optional session information (`i=`).
+    pub session_info: Option<str>,
+    /// Optional URI of description (`u=`).
+    pub uri: Option<str>,
+    /// Email addresses (`e=`).
+    pub emails: Vec<str>,
+    /// Phone numbers (`p=`).
+    pub phones: Vec<str>,
+    /// Optional session-level connection information (`c=`).
+    pub connection: Option<SdpConnection>,
+    /// Session-level bandwidth lines (`b=`).
+    pub bandwidths: Vec<SdpBandwidth>,
+    /// One or more session timing blocks (`t=` + `r=`).
+    pub timings: Vec<SdpTiming>,
+    /// Optional time zone adjustments (`z=`).
+    pub time_zones: Option<str>,
+    /// Optional deprecated `k=` encryption key preserved losslessly if present.
+    pub encryption_key: Option<str>,
+    /// Ordered session-level `a=` attributes.
+    pub attributes: Vec<SdpAttribute>,
+    /// Zero or more `m=` media sections.
+    pub media: Vec<MediaDescription>,
+}
+
+// --- Typed WebRTC & RTP Attribute Structures ---
+
+/// RFC 8866 §6.6 `a=rtpmap:<payload-type> <encoding-name>/<clock-rate>[/<channels>]`.
+@derive(Eq, Show)
+pub struct RtpMap {
+    pub payload_type: u8,
+    pub encoding_name: str,
+    pub clock_rate: u32,
+    pub channels: Option<u32>,
+}
+
+/// RFC 8866 §6.15 `a=fmtp:<format> <params>`.
+@derive(Eq, Show)
+pub struct Fmtp {
+    pub format: str,
+    pub params: Vec<(str, Option<str>)>,
+}
+
+/// RFC 8445 §5.1 ICE candidate type (`typ host|srflx|prflx|relay`).
+@derive(Copy, Eq, Show)
+pub enum IceCandidateType {
+    Host,
+    Srflx,
+    Prflx,
+    Relay,
+}
+
+/// Canonical lowercase ICE candidate type token.
+pub fn IceCandidateType.as_str(t: IceCandidateType) -> str {
+    match t {
+        .Host => "host",
+        .Srflx => "srflx",
+        .Prflx => "prflx",
+        .Relay => "relay",
+    }
+}
+
+/// RFC 8445 §5.1 ICE Candidate (`a=candidate:<foundation> <component-id> <transport> <priority> <address> <port> typ <type> ...`).
+@derive(Eq, Show)
+pub struct IceCandidate {
+    pub foundation: str,
+    pub component_id: u32,
+    pub transport: str,
+    pub priority: u32,
+    pub address: str,
+    pub port: u16,
+    pub typ: IceCandidateType,
+    pub raddr: Option<str>,
+    pub rport: Option<u16>,
+    pub tcptype: Option<str>,
+    pub generation: Option<u32>,
+    pub ufrag: Option<str>,
+    /// Additional RFC 8445 `extension-att-name extension-att-value` pairs (e.g. `network-id`, `network-cost`).
+    pub extensions: Vec<(str, str)>,
+}
+
+/// RFC 8122 §5 DTLS Certificate Fingerprint (`a=fingerprint:<hash-alg> <hex:hex:...>`).
+@derive(Eq, Show)
+pub struct DtlsFingerprint {
+    pub hash_alg: str,
+    pub fingerprint: str,
+}
+
+/// RFC 5576 §4.1 Source-Specific Media Attribute (`a=ssrc:<ssrc-id> <attribute>[:<value>]`).
+@derive(Eq, Show)
+pub struct SsrcAttribute {
+    pub ssrc_id: u32,
+    pub attribute: str,
+    pub value: Option<str>,
+}
+
+/// RFC 8843 / RFC 5888 Media Grouping (`a=group:BUNDLE 0 1 2`).
+@derive(Eq, Show)
+pub struct BundleGroup {
+    pub semantics: str,
+    pub mids: Vec<str>,
+}
+
+/// RFC 8866 §6.7 Media direction attribute (`a=sendrecv`, `a=sendonly`, `a=recvonly`, `a=inactive`).
+@derive(Copy, Eq, Show)
+pub enum MediaDirection {
+    SendRecv,
+    SendOnly,
+    RecvOnly,
+    Inactive,
+}
+
+/// Canonical SDP attribute name for a `MediaDirection`.
+pub fn MediaDirection.as_str(d: MediaDirection) -> str {
+    match d {
+        .SendRecv => "sendrecv",
+        .SendOnly => "sendonly",
+        .RecvOnly => "recvonly",
+        .Inactive => "inactive",
+    }
+}
+
+/// RFC 4145 §4.1 TCP / DTLS Connection Setup Role (`a=setup:active|passive|actpass|holdconn`).
+@derive(Copy, Eq, Show)
+pub enum SetupRole {
+    Active,
+    Passive,
+    Actpass,
+    Holdconn,
+}
+
+/// Canonical lowercase SDP attribute value for `SetupRole`.
+pub fn SetupRole.as_str(r: SetupRole) -> str {
+    match r {
+        .Active => "active",
+        .Passive => "passive",
+        .Actpass => "actpass",
+        .Holdconn => "holdconn",
+    }
+}
+
+// --- Space-Separated Token Helper ---
+
+/// Split `bytes[lo..hi]` on ASCII space (`0x20`) into non-empty `(start, end)` token spans.
+priv fn split_space_spans(bytes: [u8], lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let cur: u64 = lo
+    while cur < hi {
+        while cur < hi && bytes[cur] == 32u8 { cur += 1u64 }
+        if cur >= hi { break }
+        let start: u64 = cur
+        while cur < hi && bytes[cur] != 32u8 { cur += 1u64 }
+        out.push((start, cur))
+    }
+    out
+}
+
+/// True iff `bytes[lo..hi]` consists of 1+ ASCII decimal digits.
+priv fn is_all_digits_range(bytes: [u8], lo: u64, hi: u64) -> bool {
+    if lo >= hi { return false }
+    for i in lo..hi {
+        if !is_ascii_digit(bytes[i]) { return false }
+    }
+    true
+}
+
+// --- SDP Line Parsers ---
+
+priv fn parse_sdp_origin_range(bytes: [u8], lo: u64, hi: u64) -> SdpOrigin fails { SipSdpError } {
+    let toks: Vec<(u64, u64)> = split_space_spans(bytes, lo, hi)
+    if toks.len() != 6u64 { fail .InvalidSdpOrigin { at: lo } }
+    let t0: (u64, u64) = toks[0u64]
+    let t1: (u64, u64) = toks[1u64]
+    let t2: (u64, u64) = toks[2u64]
+    let t3: (u64, u64) = toks[3u64]
+    let t4: (u64, u64) = toks[4u64]
+    let t5: (u64, u64) = toks[5u64]
+    if !is_all_digits_range(bytes, t1.0, t1.1) { fail .InvalidSdpOrigin { at: t1.0 } }
+    if !is_all_digits_range(bytes, t2.0, t2.1) { fail .InvalidSdpOrigin { at: t2.0 } }
+    SdpOrigin {
+        username: slice_to_owned_str(bytes, t0.0, t0.1)?,
+        sess_id: slice_to_owned_str(bytes, t1.0, t1.1)?,
+        sess_version: slice_to_owned_str(bytes, t2.0, t2.1)?,
+        nettype: slice_to_owned_str(bytes, t3.0, t3.1)?,
+        addrtype: slice_to_owned_str(bytes, t4.0, t4.1)?,
+        unicast_address: slice_to_owned_str(bytes, t5.0, t5.1)?,
+    }
+}
+
+priv fn parse_sdp_connection_range(bytes: [u8], lo: u64, hi: u64) -> SdpConnection fails { SipSdpError } {
+    let toks: Vec<(u64, u64)> = split_space_spans(bytes, lo, hi)
+    if toks.len() != 3u64 { fail .InvalidSdpConnection { at: lo } }
+    let t0: (u64, u64) = toks[0u64]
+    let t1: (u64, u64) = toks[1u64]
+    let t2: (u64, u64) = toks[2u64]
+    let nettype: str = slice_to_owned_str(bytes, t0.0, t0.1)?
+    let addrtype: str = slice_to_owned_str(bytes, t1.0, t1.1)?
+
+    // Parse `<address>[/<ttl>[/<num>]]` (IP4) or `<address>[/<num>]` (IP6)
+    let sl1: Option<u64> = .None
+    for i in t2.0..t2.1 {
+        if bytes[i] == 47u8 {
+            sl1 = .Some(i)
+            break
+        }
+    }
+    let address: str = ""
+    let ttl: Option<u8> = .None
+    let num_addresses: Option<u32> = .None
+
+    if sl1 is .Some(s1) {
+        if s1 == t2.0 { fail .InvalidSdpConnection { at: t2.0 } }
+        address = slice_to_owned_str(bytes, t2.0, s1)?
+        let sl2: Option<u64> = .None
+        for i in (s1 + 1u64)..t2.1 {
+            if bytes[i] == 47u8 {
+                sl2 = .Some(i)
+                break
+            }
+        }
+        if sl2 is .Some(s2) {
+            // Two slashes: `/ttl/num`
+            let .Some(tv) = parse_u8_range(bytes, s1 + 1u64, s2) else {
+                fail .InvalidSdpConnection { at: s1 + 1u64 }
+            }
+            let .Some(nv) = parse_u32_range(bytes, s2 + 1u64, t2.1) else {
+                fail .InvalidSdpConnection { at: s2 + 1u64 }
+            }
+            if nv == 0u32 { fail .InvalidSdpConnection { at: s2 + 1u64 } }
+            ttl = .Some(tv)
+            num_addresses = .Some(nv)
+        } else {
+            // One slash: for IP6 it is `/num`, for IP4 it is `/ttl`
+            if str_eq_ignore_ascii_case(addrtype, "ip6") {
+                let .Some(nv) = parse_u32_range(bytes, s1 + 1u64, t2.1) else {
+                    fail .InvalidSdpConnection { at: s1 + 1u64 }
+                }
+                if nv == 0u32 { fail .InvalidSdpConnection { at: s1 + 1u64 } }
+                num_addresses = .Some(nv)
+            } else {
+                let .Some(tv) = parse_u8_range(bytes, s1 + 1u64, t2.1) else {
+                    fail .InvalidSdpConnection { at: s1 + 1u64 }
+                }
+                ttl = .Some(tv)
+            }
+        }
+    } else {
+        address = slice_to_owned_str(bytes, t2.0, t2.1)?
+    }
+
+    SdpConnection { nettype, addrtype, address, ttl, num_addresses }
+}
+
+priv fn parse_sdp_bandwidth_range(bytes: [u8], lo: u64, hi: u64) -> SdpBandwidth fails { SipSdpError } {
+    let colon: Option<u64> = .None
+    for i in lo..hi {
+        if bytes[i] == 58u8 {
+            colon = .Some(i)
+            break
+        }
+    }
+    let .Some(cp) = colon else { fail .InvalidSdpBandwidth { at: lo } }
+    if cp == lo || cp + 1u64 >= hi { fail .InvalidSdpBandwidth { at: lo } }
+    let bwtype: str = slice_to_owned_str(bytes, lo, cp)?
+    let .Some(bw) = parse_u64_range(bytes, cp + 1u64, hi) else {
+        fail .InvalidSdpBandwidth { at: cp + 1u64 }
+    }
+    SdpBandwidth { bwtype, bandwidth: bw }
+}
+
+priv fn parse_sdp_timing_range(bytes: [u8], lo: u64, hi: u64) -> SdpTiming fails { SipSdpError } {
+    let toks: Vec<(u64, u64)> = split_space_spans(bytes, lo, hi)
+    if toks.len() != 2u64 { fail .InvalidSdpTiming { at: lo } }
+    let t0: (u64, u64) = toks[0u64]
+    let t1: (u64, u64) = toks[1u64]
+    let .Some(start) = parse_u64_range(bytes, t0.0, t0.1) else { fail .InvalidSdpTiming { at: t0.0 } }
+    let .Some(stop) = parse_u64_range(bytes, t1.0, t1.1) else { fail .InvalidSdpTiming { at: t1.0 } }
+    SdpTiming { start, stop, repeats: Vec.new<SdpRepeat>() }
+}
+
+priv fn parse_sdp_repeat_range(bytes: [u8], lo: u64, hi: u64) -> SdpRepeat fails { SipSdpError } {
+    let toks: Vec<(u64, u64)> = split_space_spans(bytes, lo, hi)
+    if toks.len() < 3u64 { fail .InvalidSdpTiming { at: lo } }
+    let interval: str = slice_to_owned_str(bytes, toks[0u64].0, toks[0u64].1)?
+    let duration: str = slice_to_owned_str(bytes, toks[1u64].0, toks[1u64].1)?
+    let offsets: Vec<str> = Vec.with_capacity<str>(toks.len() - 2u64)
+    for i in 2u64..toks.len() {
+        offsets.push(slice_to_owned_str(bytes, toks[i].0, toks[i].1)?)
+    }
+    SdpRepeat { interval, duration, offsets }
+}
+
+priv fn parse_sdp_media_range(bytes: [u8], lo: u64, hi: u64) -> MediaDescription fails { SipSdpError } {
+    let toks: Vec<(u64, u64)> = split_space_spans(bytes, lo, hi)
+    if toks.len() < 4u64 { fail .InvalidSdpMedia { at: lo } }
+    let media_type: str = slice_to_owned_str(bytes, toks[0u64].0, toks[0u64].1)?
+
+    // Parse `<port>[/<port-count>]`
+    let pt: (u64, u64) = toks[1u64]
+    let sl: Option<u64> = .None
+    for i in pt.0..pt.1 {
+        if bytes[i] == 47u8 {
+            sl = .Some(i)
+            break
+        }
+    }
+    let port: u16 = 0u16
+    let port_count: Option<u16> = .None
+    if sl is .Some(sp) {
+        let .Some(p) = parse_u16_range(bytes, pt.0, sp) else { fail .InvalidSdpMedia { at: pt.0 } }
+        let .Some(pc) = parse_u16_range(bytes, sp + 1u64, pt.1) else { fail .InvalidSdpMedia { at: sp + 1u64 } }
+        if pc == 0u16 { fail .InvalidSdpMedia { at: sp + 1u64 } }
+        port = p
+        port_count = .Some(pc)
+    } else {
+        let .Some(p) = parse_u16_range(bytes, pt.0, pt.1) else { fail .InvalidSdpMedia { at: pt.0 } }
+        port = p
+    }
+
+    let proto: str = slice_to_owned_str(bytes, toks[2u64].0, toks[2u64].1)?
+    let fmts: Vec<str> = Vec.with_capacity<str>(toks.len() - 3u64)
+    for i in 3u64..toks.len() {
+        fmts.push(slice_to_owned_str(bytes, toks[i].0, toks[i].1)?)
+    }
+
+    MediaDescription {
+        media_type,
+        port,
+        port_count,
+        proto,
+        fmts,
+        title: .None,
+        connection: .None,
+        bandwidths: Vec.new<SdpBandwidth>(),
+        encryption_key: .None,
+        attributes: Vec.new<SdpAttribute>(),
+    }
+}
+
+priv fn parse_sdp_attr_range(bytes: [u8], lo: u64, hi: u64) -> SdpAttribute fails { SipSdpError } {
+    if lo >= hi { fail .InvalidSdpAttribute { at: lo } }
+    let colon: Option<u64> = .None
+    for i in lo..hi {
+        if bytes[i] == 58u8 {
+            colon = .Some(i)
+            break
+        }
+    }
+    if colon is .Some(cp) {
+        if cp == lo { fail .InvalidSdpAttribute { at: lo } }
+        let name: str = slice_to_owned_str(bytes, lo, cp)?
+        let val: str = slice_to_owned_str(bytes, cp + 1u64, hi)?
+        SdpAttribute { name, value: .Some(val) }
+    } else {
+        let name: str = slice_to_owned_str(bytes, lo, hi)?
+        SdpAttribute { name, value: .None }
+    }
+}
+
+// --- RFC 8866 Full SDP Parser & Canonical Writer ---
+
+/// Parse an RFC 8866 SDP document from raw UTF-8 bytes (accepting `\r\n` or `\n` line endings).
+pub fn parse_sdp_bytes(bytes: [u8]) -> SessionDescription fails { SipSdpError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 { fail .Empty }
+
+    let has_v: bool = false
+    let version: u8 = 0u8
+    let origin: Option<SdpOrigin> = .None
+    let session_name: Option<str> = .None
+    let session_info: Option<str> = .None
+    let uri: Option<str> = .None
+    let emails: Vec<str> = Vec.new<str>()
+    let phones: Vec<str> = Vec.new<str>()
+    let connection: Option<SdpConnection> = .None
+    let bandwidths: Vec<SdpBandwidth> = Vec.new<SdpBandwidth>()
+    let timings: Vec<SdpTiming> = Vec.new<SdpTiming>()
+    let time_zones: Option<str> = .None
+    let encryption_key: Option<str> = .None
+    let attributes: Vec<SdpAttribute> = Vec.new<SdpAttribute>()
+    let media: Vec<MediaDescription> = Vec.new<MediaDescription>()
+
+    let cur: u64 = 0u64
+    let in_media: bool = false
+
+    while cur < n {
+        let line_end: u64 = n
+        let next_pos: u64 = n
+        if find_line_bounds(bytes, cur) is .Some((le, np)) {
+            line_end = le
+            next_pos = np
+        } else {
+            // Final line without trailing newline: strip lone trailing '\r' if present
+            line_end = if n > cur && bytes[n - 1u64] == 13u8 { n - 1u64 } else { n }
+            next_pos = n
+        }
+
+        // Skip trailing empty lines after SDP body (common in real-world SIP payloads)
+        if line_end == cur {
+            cur = next_pos
+            continue
+        }
+
+        if line_end - cur < 2u64 || bytes[cur + 1u64] != 61u8 {
+            fail .InvalidSdpLine { at: cur }
+        }
+        let field_type: u8 = bytes[cur]
+        let val_lo: u64 = cur + 2u64
+        let val_hi: u64 = line_end
+
+        if !has_v {
+            if field_type != 118u8 { fail .MissingSdpField { field: 118u8 } }
+            let .Some(v) = parse_u8_range(bytes, val_lo, val_hi) else { fail .InvalidSdpVersion { at: val_lo } }
+            if v != 0u8 { fail .InvalidSdpVersion { at: val_lo } }
+            version = v
+            has_v = true
+            cur = next_pos
+            continue
+        }
+
+        if field_type == 109u8 {
+            // `m=` starts a new media section
+            in_media = true
+            media.push(parse_sdp_media_range(bytes, val_lo, val_hi)?)
+        } else if in_media {
+            let m_idx: u64 = media.len() - 1u64
+            if field_type == 105u8 {
+                media[m_idx].title = .Some(slice_to_owned_str(bytes, val_lo, val_hi)?)
+            } else if field_type == 99u8 {
+                media[m_idx].connection = .Some(parse_sdp_connection_range(bytes, val_lo, val_hi)?)
+            } else if field_type == 98u8 {
+                media[m_idx].bandwidths.push(parse_sdp_bandwidth_range(bytes, val_lo, val_hi)?)
+            } else if field_type == 107u8 {
+                media[m_idx].encryption_key = .Some(slice_to_owned_str(bytes, val_lo, val_hi)?)
+            } else if field_type == 97u8 {
+                media[m_idx].attributes.push(parse_sdp_attr_range(bytes, val_lo, val_hi)?)
+            } else {
+                fail .InvalidSdpLine { at: cur }
+            }
+        } else {
+            if field_type == 111u8 {
+                if origin.is_some() { fail .InvalidSdpOrigin { at: cur } }
+                origin = .Some(parse_sdp_origin_range(bytes, val_lo, val_hi)?)
+            } else if field_type == 115u8 {
+                if session_name.is_some() { fail .InvalidSdpLine { at: cur } }
+                session_name = .Some(slice_to_owned_str(bytes, val_lo, val_hi)?)
+            } else if field_type == 105u8 {
+                session_info = .Some(slice_to_owned_str(bytes, val_lo, val_hi)?)
+            } else if field_type == 117u8 {
+                uri = .Some(slice_to_owned_str(bytes, val_lo, val_hi)?)
+            } else if field_type == 101u8 {
+                emails.push(slice_to_owned_str(bytes, val_lo, val_hi)?)
+            } else if field_type == 112u8 {
+                phones.push(slice_to_owned_str(bytes, val_lo, val_hi)?)
+            } else if field_type == 99u8 {
+                connection = .Some(parse_sdp_connection_range(bytes, val_lo, val_hi)?)
+            } else if field_type == 98u8 {
+                bandwidths.push(parse_sdp_bandwidth_range(bytes, val_lo, val_hi)?)
+            } else if field_type == 116u8 {
+                timings.push(parse_sdp_timing_range(bytes, val_lo, val_hi)?)
+            } else if field_type == 114u8 {
+                if timings.is_empty() { fail .InvalidSdpTiming { at: cur } }
+                let t_idx: u64 = timings.len() - 1u64
+                timings[t_idx].repeats.push(parse_sdp_repeat_range(bytes, val_lo, val_hi)?)
+            } else if field_type == 122u8 {
+                time_zones = .Some(slice_to_owned_str(bytes, val_lo, val_hi)?)
+            } else if field_type == 107u8 {
+                encryption_key = .Some(slice_to_owned_str(bytes, val_lo, val_hi)?)
+            } else if field_type == 97u8 {
+                attributes.push(parse_sdp_attr_range(bytes, val_lo, val_hi)?)
+            } else {
+                fail .InvalidSdpLine { at: cur }
+            }
+        }
+        cur = next_pos
+    }
+
+    if !has_v { fail .MissingSdpField { field: 118u8 } }
+    let .Some(orig) = origin else { fail .MissingSdpField { field: 111u8 } }
+    let .Some(sname) = session_name else { fail .MissingSdpField { field: 115u8 } }
+    if timings.is_empty() { fail .MissingSdpField { field: 116u8 } }
+
+    SessionDescription {
+        version,
+        origin: orig,
+        session_name: sname,
+        session_info,
+        uri,
+        emails,
+        phones,
+        connection,
+        bandwidths,
+        timings,
+        time_zones,
+        encryption_key,
+        attributes,
+        media,
+    }
+}
+
+/// Parse an RFC 8866 SDP document from a UTF-8 string.
+pub fn parse_sdp(s: str) -> SessionDescription fails { SipSdpError } {
+    let b: [u8] = s
+    parse_sdp_bytes(b)?
+}
+
+/// Write a `c=` connection line into `out`.
+priv fn write_sdp_connection(c: SdpConnection, mut out: std.bytes.Bytes) {
+    out.push_str("c=")
+    out.push_str(c.nettype)
+    out.push_byte(' ')
+    out.push_str(c.addrtype)
+    out.push_byte(' ')
+    out.push_str(c.address)
+    if c.ttl is .Some(tv) {
+        out.push_byte('/')
+        out.push_u64(tv.to_u64())
+        if c.num_addresses is .Some(nv) {
+            out.push_byte('/')
+            out.push_u64(nv.to_u64())
+        }
+    } else if c.num_addresses is .Some(nv) {
+        out.push_byte('/')
+        out.push_u64(nv.to_u64())
+    }
+    out.push_str("\r\n")
+}
+
+/// Write an `a=` attribute line into `out`.
+priv fn write_sdp_attr(a: SdpAttribute, mut out: std.bytes.Bytes) {
+    out.push_str("a=")
+    out.push_str(a.name)
+    if a.value is .Some(v) {
+        out.push_byte(':')
+        out.push_str(v)
+    }
+    out.push_str("\r\n")
+}
+
+/// Serialize `sdp` into canonical RFC 8866 wire bytes with `\r\n` line endings.
+pub fn format_sdp_bytes(sdp: SessionDescription) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("v=")
+    out.push_u64(sdp.version.to_u64())
+    out.push_str("\r\n")
+
+    out.push_str("o=")
+    out.push_str(sdp.origin.username)
+    out.push_byte(' ')
+    out.push_str(sdp.origin.sess_id)
+    out.push_byte(' ')
+    out.push_str(sdp.origin.sess_version)
+    out.push_byte(' ')
+    out.push_str(sdp.origin.nettype)
+    out.push_byte(' ')
+    out.push_str(sdp.origin.addrtype)
+    out.push_byte(' ')
+    out.push_str(sdp.origin.unicast_address)
+    out.push_str("\r\n")
+
+    out.push_str("s=")
+    out.push_str(sdp.session_name)
+    out.push_str("\r\n")
+
+    if sdp.session_info is .Some(si) {
+        out.push_str("i=")
+        out.push_str(si)
+        out.push_str("\r\n")
+    }
+    if sdp.uri is .Some(u) {
+        out.push_str("u=")
+        out.push_str(u)
+        out.push_str("\r\n")
+    }
+    for i in 0u64..sdp.emails.len() {
+        if sdp.emails.get_view(i) is .Some(em) {
+            out.push_str("e=")
+            out.push_str(em)
+            out.push_str("\r\n")
+        }
+    }
+    for i in 0u64..sdp.phones.len() {
+        if sdp.phones.get_view(i) is .Some(ph) {
+            out.push_str("p=")
+            out.push_str(ph)
+            out.push_str("\r\n")
+        }
+    }
+    if sdp.connection is .Some(c) {
+        write_sdp_connection(c, mut out)
+    }
+    for i in 0u64..sdp.bandwidths.len() {
+        if sdp.bandwidths.get_view(i) is .Some(bw) {
+            out.push_str("b=")
+            out.push_str(bw.bwtype)
+            out.push_byte(':')
+            out.push_u64(bw.bandwidth)
+            out.push_str("\r\n")
+        }
+    }
+    for i in 0u64..sdp.timings.len() {
+        if sdp.timings.get_view(i) is .Some(tm) {
+            out.push_str("t=")
+            out.push_u64(tm.start)
+            out.push_byte(' ')
+            out.push_u64(tm.stop)
+            out.push_str("\r\n")
+            for j in 0u64..tm.repeats.len() {
+                if tm.repeats.get_view(j) is .Some(rep) {
+                    out.push_str("r=")
+                    out.push_str(rep.interval)
+                    out.push_byte(' ')
+                    out.push_str(rep.duration)
+                    for k in 0u64..rep.offsets.len() {
+                        if rep.offsets.get_view(k) is .Some(off) {
+                            out.push_byte(' ')
+                            out.push_str(off)
+                        }
+                    }
+                    out.push_str("\r\n")
+                }
+            }
+        }
+    }
+    if sdp.time_zones is .Some(tz) {
+        out.push_str("z=")
+        out.push_str(tz)
+        out.push_str("\r\n")
+    }
+    if sdp.encryption_key is .Some(ek) {
+        out.push_str("k=")
+        out.push_str(ek)
+        out.push_str("\r\n")
+    }
+    for i in 0u64..sdp.attributes.len() {
+        if sdp.attributes.get_view(i) is .Some(a) {
+            write_sdp_attr(a, mut out)
+        }
+    }
+    for i in 0u64..sdp.media.len() {
+        if sdp.media.get_view(i) is .Some(m) {
+            out.push_str("m=")
+            out.push_str(m.media_type)
+            out.push_byte(' ')
+            out.push_u64(m.port.to_u64())
+            if m.port_count is .Some(pc) {
+                out.push_byte('/')
+                out.push_u64(pc.to_u64())
+            }
+            out.push_byte(' ')
+            out.push_str(m.proto)
+            for j in 0u64..m.fmts.len() {
+                if m.fmts.get_view(j) is .Some(f) {
+                    out.push_byte(' ')
+                    out.push_str(f)
+                }
+            }
+            out.push_str("\r\n")
+            if m.title is .Some(ti) {
+                out.push_str("i=")
+                out.push_str(ti)
+                out.push_str("\r\n")
+            }
+            if m.connection is .Some(mc) {
+                write_sdp_connection(mc, mut out)
+            }
+            for j in 0u64..m.bandwidths.len() {
+                if m.bandwidths.get_view(j) is .Some(bw) {
+                    out.push_str("b=")
+                    out.push_str(bw.bwtype)
+                    out.push_byte(':')
+                    out.push_u64(bw.bandwidth)
+                    out.push_str("\r\n")
+                }
+            }
+            if m.encryption_key is .Some(ek) {
+                out.push_str("k=")
+                out.push_str(ek)
+                out.push_str("\r\n")
+            }
+            for j in 0u64..m.attributes.len() {
+                if m.attributes.get_view(j) is .Some(a) {
+                    write_sdp_attr(a, mut out)
+                }
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Serialize `sdp` into a canonical RFC 8866 SDP string with `\r\n` line endings.
+pub fn format_sdp(sdp: SessionDescription) -> str {
+    let raw: Vec<u8> = format_sdp_bytes(sdp)
+    std.text.from_utf8_slice(raw.view_of()) ?? ""
+}
+
+// --- Typed WebRTC & RTP Attribute Parsers ---
+
+/// Parse RFC 8866 §6.6 `a=rtpmap` value (`111 opus/48000/2` or `0 PCMU/8000`).
+pub fn parse_rtpmap(value: str) -> RtpMap fails { SipSdpError } {
+    let b: [u8] = value
+    let (a, end) = trim_lws_range(b, 0u64, b.len())
+    if a >= end { fail .InvalidSdpAttribute { at: 0u64 } }
+
+    let sp: Option<u64> = .None
+    for i in a..end {
+        if b[i] == 32u8 {
+            sp = .Some(i)
+            break
+        }
+    }
+    let .Some(spos) = sp else { fail .InvalidSdpAttribute { at: a } }
+    let .Some(pt) = parse_u8_range(b, a, spos) else { fail .InvalidSdpAttribute { at: a } }
+    if pt > 127u8 { fail .InvalidSdpAttribute { at: a } }
+
+    let enc_start: u64 = spos + 1u64
+    while enc_start < end && b[enc_start] == 32u8 { enc_start += 1u64 }
+    let sl1: Option<u64> = .None
+    for i in enc_start..end {
+        if b[i] == 47u8 {
+            sl1 = .Some(i)
+            break
+        }
+    }
+    let .Some(s1) = sl1 else { fail .InvalidSdpAttribute { at: enc_start } }
+    if s1 == enc_start { fail .InvalidSdpAttribute { at: enc_start } }
+    let encoding_name: str = slice_to_owned_str(b, enc_start, s1)?
+
+    let sl2: Option<u64> = .None
+    for i in (s1 + 1u64)..end {
+        if b[i] == 47u8 {
+            sl2 = .Some(i)
+            break
+        }
+    }
+    let clock_rate: u32 = 0u32
+    let channels: Option<u32> = .None
+    if sl2 is .Some(s2) {
+        let .Some(cr) = parse_u32_range(b, s1 + 1u64, s2) else { fail .InvalidSdpAttribute { at: s1 + 1u64 } }
+        if cr == 0u32 { fail .InvalidSdpAttribute { at: s1 + 1u64 } }
+        let .Some(ch) = parse_u32_range(b, s2 + 1u64, end) else { fail .InvalidSdpAttribute { at: s2 + 1u64 } }
+        if ch == 0u32 { fail .InvalidSdpAttribute { at: s2 + 1u64 } }
+        clock_rate = cr
+        channels = .Some(ch)
+    } else {
+        let .Some(cr) = parse_u32_range(b, s1 + 1u64, end) else { fail .InvalidSdpAttribute { at: s1 + 1u64 } }
+        if cr == 0u32 { fail .InvalidSdpAttribute { at: s1 + 1u64 } }
+        clock_rate = cr
+    }
+    RtpMap { payload_type: pt, encoding_name, clock_rate, channels }
+}
+
+/// Parse RFC 8866 §6.15 `a=fmtp` value (`111 minptime=10;useinbandfec=1`).
+pub fn parse_fmtp(value: str) -> Fmtp fails { SipSdpError } {
+    let b: [u8] = value
+    let (a, end) = trim_lws_range(b, 0u64, b.len())
+    if a >= end { fail .InvalidSdpAttribute { at: 0u64 } }
+
+    let sp: Option<u64> = .None
+    for i in a..end {
+        if b[i] == 32u8 {
+            sp = .Some(i)
+            break
+        }
+    }
+    let .Some(spos) = sp else { fail .InvalidSdpAttribute { at: a } }
+    let format: str = slice_to_owned_str(b, a, spos)?
+    let (pa, pb) = trim_lws_range(b, spos + 1u64, end)
+    if pa >= pb { fail .InvalidSdpAttribute { at: spos + 1u64 } }
+
+    let params: Vec<(str, Option<str>)> = Vec.new<(str, Option<str>)>()
+    let cur: u64 = pa
+    while cur < pb {
+        let next_s: u64 = pb
+        for i in cur..pb {
+            if b[i] == 59u8 {
+                next_s = i
+                break
+            }
+        }
+        let (ia, ib) = trim_lws_range(b, cur, next_s)
+        if ia < ib {
+            let eq: Option<u64> = .None
+            for i in ia..ib {
+                if b[i] == 61u8 {
+                    eq = .Some(i)
+                    break
+                }
+            }
+            if eq is .Some(ep) {
+                let (ka, kb) = trim_lws_range(b, ia, ep)
+                let (va, vb) = trim_lws_range(b, ep + 1u64, ib)
+                if ka >= kb { fail .InvalidSdpAttribute { at: ia } }
+                params.push((slice_to_owned_str(b, ka, kb)?, .Some(slice_to_owned_str(b, va, vb)?)))
+            } else {
+                params.push((slice_to_owned_str(b, ia, ib)?, .None))
+            }
+        }
+        cur = if next_s < pb { next_s + 1u64 } else { pb }
+    }
+    Fmtp { format, params }
+}
+
+/// Parse RFC 8445 §5.1 `a=candidate` value (`<foundation> <component-id> <transport> <priority> <addr> <port> typ <type> ...`).
+/// Accepts either the attribute value alone or a string prefixed with `"candidate:"`.
+pub fn parse_ice_candidate(value: str) -> IceCandidate fails { SipSdpError } {
+    let b: [u8] = value
+    let (a, end) = trim_lws_range(b, 0u64, b.len())
+    if end - a >= 10u64 && slice_eq_lower(b, a, a + 10u64, "candidate:") {
+        a += 10u64
+    }
+    let toks: Vec<(u64, u64)> = split_space_spans(b, a, end)
+    // Minimum 8 tokens: foundation component transport priority address port "typ" cand-type
+    if toks.len() < 8u64 { fail .InvalidSdpAttribute { at: a } }
+
+    let foundation: str = slice_to_owned_str(b, toks[0u64].0, toks[0u64].1)?
+    let .Some(component_id) = parse_u32_range(b, toks[1u64].0, toks[1u64].1) else {
+        fail .InvalidSdpAttribute { at: toks[1u64].0 }
+    }
+    if component_id == 0u32 { fail .InvalidSdpAttribute { at: toks[1u64].0 } }
+    let transport: str = slice_to_owned_str(b, toks[2u64].0, toks[2u64].1)?
+    let .Some(priority) = parse_u32_range(b, toks[3u64].0, toks[3u64].1) else {
+        fail .InvalidSdpAttribute { at: toks[3u64].0 }
+    }
+    let address: str = slice_to_owned_str(b, toks[4u64].0, toks[4u64].1)?
+    let .Some(port) = parse_u16_range(b, toks[5u64].0, toks[5u64].1) else {
+        fail .InvalidSdpAttribute { at: toks[5u64].0 }
+    }
+
+    if !slice_eq_lower(b, toks[6u64].0, toks[6u64].1, "typ") {
+        fail .InvalidSdpAttribute { at: toks[6u64].0 }
+    }
+    let typ: IceCandidateType = if slice_eq_lower(b, toks[7u64].0, toks[7u64].1, "host") {
+        .Host
+    } else if slice_eq_lower(b, toks[7u64].0, toks[7u64].1, "srflx") {
+        .Srflx
+    } else if slice_eq_lower(b, toks[7u64].0, toks[7u64].1, "prflx") {
+        .Prflx
+    } else if slice_eq_lower(b, toks[7u64].0, toks[7u64].1, "relay") {
+        .Relay
+    } else {
+        fail .InvalidSdpAttribute { at: toks[7u64].0 }
+    }
+
+    let raddr: Option<str> = .None
+    let rport: Option<u16> = .None
+    let tcptype: Option<str> = .None
+    let generation: Option<u32> = .None
+    let ufrag: Option<str> = .None
+    let extensions: Vec<(str, str)> = Vec.new<(str, str)>()
+
+    let idx: u64 = 8u64
+    while idx < toks.len() {
+        if idx + 1u64 >= toks.len() { fail .InvalidSdpAttribute { at: toks[idx].0 } }
+        let kt: (u64, u64) = toks[idx]
+        let vt: (u64, u64) = toks[idx + 1u64]
+        if slice_eq_lower(b, kt.0, kt.1, "raddr") {
+            raddr = .Some(slice_to_owned_str(b, vt.0, vt.1)?)
+        } else if slice_eq_lower(b, kt.0, kt.1, "rport") {
+            let .Some(rp) = parse_u16_range(b, vt.0, vt.1) else {
+                fail .InvalidSdpAttribute { at: vt.0 }
+            }
+            rport = .Some(rp)
+        } else if slice_eq_lower(b, kt.0, kt.1, "tcptype") {
+            tcptype = .Some(slice_to_owned_str(b, vt.0, vt.1)?)
+        } else if slice_eq_lower(b, kt.0, kt.1, "generation") {
+            let .Some(g) = parse_u32_range(b, vt.0, vt.1) else {
+                fail .InvalidSdpAttribute { at: vt.0 }
+            }
+            generation = .Some(g)
+        } else if slice_eq_lower(b, kt.0, kt.1, "ufrag") {
+            ufrag = .Some(slice_to_owned_str(b, vt.0, vt.1)?)
+        } else {
+            extensions.push((slice_to_owned_str(b, kt.0, kt.1)?, slice_to_owned_str(b, vt.0, vt.1)?))
+        }
+        idx += 2u64
+    }
+
+    IceCandidate {
+        foundation,
+        component_id,
+        transport,
+        priority,
+        address,
+        port,
+        typ,
+        raddr,
+        rport,
+        tcptype,
+        generation,
+        ufrag,
+        extensions,
+    }
+}
+
+/// Format an `IceCandidate` into canonical RFC 8445 `a=candidate` attribute value syntax.
+pub fn IceCandidate.format(c: IceCandidate) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str(c.foundation)
+    out.push_byte(' ')
+    out.push_u64(c.component_id.to_u64())
+    out.push_byte(' ')
+    out.push_str(c.transport)
+    out.push_byte(' ')
+    out.push_u64(c.priority.to_u64())
+    out.push_byte(' ')
+    out.push_str(c.address)
+    out.push_byte(' ')
+    out.push_u64(c.port.to_u64())
+    out.push_str(" typ ")
+    out.push_str(c.typ.as_str())
+    if c.raddr is .Some(ra) {
+        out.push_str(" raddr ")
+        out.push_str(ra)
+    }
+    if c.rport is .Some(rp) {
+        out.push_str(" rport ")
+        out.push_u64(rp.to_u64())
+    }
+    if c.tcptype is .Some(tt) {
+        out.push_str(" tcptype ")
+        out.push_str(tt)
+    }
+    if c.generation is .Some(g) {
+        out.push_str(" generation ")
+        out.push_u64(g.to_u64())
+    }
+    if c.ufrag is .Some(uf) {
+        out.push_str(" ufrag ")
+        out.push_str(uf)
+    }
+    for i in 0u64..c.extensions.len() {
+        if c.extensions.get_view(i) is .Some(ext) {
+            out.push_byte(' ')
+            out.push_str(ext.0)
+            out.push_byte(' ')
+            out.push_str(ext.1)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Parse RFC 8122 `a=fingerprint` value (`sha-256 AA:BB:CC:...`).
+pub fn parse_fingerprint(value: str) -> DtlsFingerprint fails { SipSdpError } {
+    let b: [u8] = value
+    let (a, end) = trim_lws_range(b, 0u64, b.len())
+    let toks: Vec<(u64, u64)> = split_space_spans(b, a, end)
+    if toks.len() != 2u64 { fail .InvalidSdpAttribute { at: a } }
+    let hash_alg: str = slice_to_owned_str(b, toks[0u64].0, toks[0u64].1)?
+    let fp0: u64 = toks[1u64].0
+    let fp1: u64 = toks[1u64].1
+    let fplen: u64 = fp1 - fp0
+    // Valid colon-separated hex byte pairs: `HH` or `HH:HH:...` -> length is `3*k - 1` (`fplen >= 2` and `(fplen + 1) % 3 == 0`)
+    if fplen < 2u64 || (fplen + 1u64) % 3u64 != 0u64 {
+        fail .InvalidSdpAttribute { at: fp0 }
+    }
+    let pos: u64 = fp0
+    while pos < fp1 {
+        if !is_ascii_hex(b[pos]) || !is_ascii_hex(b[pos + 1u64]) {
+            fail .InvalidSdpAttribute { at: pos }
+        }
+        pos += 2u64
+        if pos < fp1 {
+            if b[pos] != 58u8 { fail .InvalidSdpAttribute { at: pos } }
+            pos += 1u64
+        }
+    }
+    let fingerprint: str = slice_to_owned_str(b, fp0, fp1)?
+    DtlsFingerprint { hash_alg, fingerprint }
+}
+
+/// Parse RFC 5576 `a=ssrc` value (`<ssrc-id> <attribute>[:<value>]`).
+pub fn parse_ssrc(value: str) -> SsrcAttribute fails { SipSdpError } {
+    let b: [u8] = value
+    let (a, end) = trim_lws_range(b, 0u64, b.len())
+    if a >= end { fail .InvalidSdpAttribute { at: 0u64 } }
+
+    let sp: Option<u64> = .None
+    for i in a..end {
+        if b[i] == 32u8 {
+            sp = .Some(i)
+            break
+        }
+    }
+    let .Some(spos) = sp else { fail .InvalidSdpAttribute { at: a } }
+    let .Some(ssrc_id) = parse_u32_range(b, a, spos) else { fail .InvalidSdpAttribute { at: a } }
+
+    let rest_lo: u64 = spos + 1u64
+    while rest_lo < end && b[rest_lo] == 32u8 { rest_lo += 1u64 }
+    if rest_lo >= end { fail .InvalidSdpAttribute { at: spos + 1u64 } }
+
+    let colon: Option<u64> = .None
+    for i in rest_lo..end {
+        if b[i] == 58u8 {
+            colon = .Some(i)
+            break
+        }
+    }
+    if colon is .Some(cp) {
+        if cp == rest_lo { fail .InvalidSdpAttribute { at: rest_lo } }
+        SsrcAttribute {
+            ssrc_id,
+            attribute: slice_to_owned_str(b, rest_lo, cp)?,
+            value: .Some(slice_to_owned_str(b, cp + 1u64, end)?),
+        }
+    } else {
+        SsrcAttribute {
+            ssrc_id,
+            attribute: slice_to_owned_str(b, rest_lo, end)?,
+            value: .None,
+        }
+    }
+}
+
+/// Parse RFC 8843 / RFC 5888 `a=group` value (`BUNDLE 0 1 2`).
+pub fn parse_group(value: str) -> BundleGroup fails { SipSdpError } {
+    let b: [u8] = value
+    let (a, end) = trim_lws_range(b, 0u64, b.len())
+    let toks: Vec<(u64, u64)> = split_space_spans(b, a, end)
+    if toks.is_empty() { fail .InvalidSdpAttribute { at: a } }
+    let semantics: str = slice_to_owned_str(b, toks[0u64].0, toks[0u64].1)?
+    let mids: Vec<str> = Vec.with_capacity<str>(if toks.len() > 1u64 { toks.len() - 1u64 } else { 0u64 })
+    for i in 1u64..toks.len() {
+        mids.push(slice_to_owned_str(b, toks[i].0, toks[i].1)?)
+    }
+    BundleGroup { semantics, mids }
+}
+
+/// Parse RFC 4145 `a=setup` value (`active`, `passive`, `actpass`, `holdconn`).
+pub fn parse_setup_role(value: str) -> SetupRole fails { SipSdpError } {
+    let b: [u8] = value
+    let (a, end) = trim_lws_range(b, 0u64, b.len())
+    if slice_eq_lower(b, a, end, "active") { return .Active }
+    if slice_eq_lower(b, a, end, "passive") { return .Passive }
+    if slice_eq_lower(b, a, end, "actpass") { return .Actpass }
+    if slice_eq_lower(b, a, end, "holdconn") { return .Holdconn }
+    fail .InvalidSdpAttribute { at: a }
+}
+
+// --- SessionDescription & MediaDescription Query Helpers ---
+
+/// Extract direction attribute from a slice of `SdpAttribute`s, returning `.None` if absent.
+priv fn find_direction_attr(attrs: [SdpAttribute]) -> Option<MediaDirection> {
+    for i in 0u64..attrs.len() {
+        let name: str = attrs[i].name
+        if name == "sendrecv" { return .Some(.SendRecv) }
+        if name == "sendonly" { return .Some(.SendOnly) }
+        if name == "recvonly" { return .Some(.RecvOnly) }
+        if name == "inactive" { return .Some(.Inactive) }
+    }
+    .None
+}
+
+/// Find the first attribute value matching `name` in `attrs`.
+priv fn find_attr_value(attrs: [SdpAttribute], name: str) -> Option<str> {
+    for i in 0u64..attrs.len() {
+        if attrs[i].name == name {
+            if attrs[i].value is .Some(v) {
+                return .Some(v.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// True iff flag or valued attribute `name` is present in `attrs`.
+priv fn has_attr(attrs: [SdpAttribute], name: str) -> bool {
+    for i in 0u64..attrs.len() {
+        if attrs[i].name == name { return true }
+    }
+    false
+}
+
+/// Session-level default `MediaDirection` (defaults to `.SendRecv` per RFC 8866 §6.7).
+pub fn SessionDescription.direction(sdp: SessionDescription) -> MediaDirection {
+    find_direction_attr(sdp.attributes.view_of()) ?? .SendRecv
+}
+
+/// Effective `MediaDirection` for media section `m` within `sdp` (media attribute overrides session default).
+pub fn media_direction(sdp: SessionDescription, m: MediaDescription) -> MediaDirection {
+    find_direction_attr(m.attributes.view_of()) ?? sdp.direction()
+}
+
+/// Effective `SdpConnection` for media section `m` (media `c=` overrides session `c=` per RFC 8866 §5.7).
+pub fn MediaDescription.effective_connection(m: MediaDescription, sdp: SessionDescription) -> Option<SdpConnection> {
+    match m.connection {
+        .Some(c) => .Some(c.clone()),
+        .None => sdp.connection.clone(),
+    }
+}
+
+/// Parse all session-level `a=group:...` attributes.
+pub fn SessionDescription.groups(sdp: SessionDescription) -> Vec<BundleGroup> fails { SipSdpError } {
+    let out: Vec<BundleGroup> = Vec.new<BundleGroup>()
+    for i in 0u64..sdp.attributes.len() {
+        if sdp.attributes.get_view(i) is .Some(a) {
+            if a.name == "group" {
+                let .Some(v) = a.value else { fail .InvalidSdpAttribute { at: 0u64 } }
+                out.push(parse_group(v)?)
+            }
+        }
+    }
+    out
+}
+
+/// Return the list of `mid`s inside the first `a=group:BUNDLE ...` attribute, if present.
+pub fn SessionDescription.bundle_mids(sdp: SessionDescription) -> Option<Vec<str>> fails { SipSdpError } {
+    let gs: Vec<BundleGroup> = sdp.groups()?
+    for g in move gs {
+        if str_eq_ignore_ascii_case(g.semantics, "bundle") {
+            return .Some(g.mids)
+        }
+    }
+    .None
+}
+
+/// Session-level DTLS `a=fingerprint` if present.
+pub fn SessionDescription.fingerprint(sdp: SessionDescription) -> Option<DtlsFingerprint> fails { SipSdpError } {
+    let .Some(v) = find_attr_value(sdp.attributes.view_of(), "fingerprint") else { return .None }
+    .Some(parse_fingerprint(v)?)
+}
+
+/// Session-level `a=ice-ufrag` if present.
+pub fn SessionDescription.ice_ufrag(sdp: SessionDescription) -> Option<str> {
+    find_attr_value(sdp.attributes.view_of(), "ice-ufrag")
+}
+
+/// Session-level `a=ice-pwd` if present.
+pub fn SessionDescription.ice_pwd(sdp: SessionDescription) -> Option<str> {
+    find_attr_value(sdp.attributes.view_of(), "ice-pwd")
+}
+
+/// Media-level `a=mid` identifier (RFC 8843 / RFC 5888).
+pub fn MediaDescription.mid(m: MediaDescription) -> Option<str> {
+    find_attr_value(m.attributes.view_of(), "mid")
+}
+
+/// True iff `a=rtcp-mux` is present on this media description.
+pub fn MediaDescription.has_rtcp_mux(m: MediaDescription) -> bool {
+    has_attr(m.attributes.view_of(), "rtcp-mux")
+}
+
+/// Media-level `a=ice-ufrag` if present.
+pub fn MediaDescription.ice_ufrag(m: MediaDescription) -> Option<str> {
+    find_attr_value(m.attributes.view_of(), "ice-ufrag")
+}
+
+/// Media-level `a=ice-pwd` if present.
+pub fn MediaDescription.ice_pwd(m: MediaDescription) -> Option<str> {
+    find_attr_value(m.attributes.view_of(), "ice-pwd")
+}
+
+/// Media-level `a=setup` role (RFC 4145) if present.
+pub fn MediaDescription.setup_role(m: MediaDescription) -> Option<SetupRole> fails { SipSdpError } {
+    let .Some(v) = find_attr_value(m.attributes.view_of(), "setup") else { return .None }
+    .Some(parse_setup_role(v)?)
+}
+
+/// Media-level DTLS `a=fingerprint` (falls back to session-level if caller checks `sdp.fingerprint()`).
+pub fn MediaDescription.fingerprint(m: MediaDescription) -> Option<DtlsFingerprint> fails { SipSdpError } {
+    let .Some(v) = find_attr_value(m.attributes.view_of(), "fingerprint") else { return .None }
+    .Some(parse_fingerprint(v)?)
+}
+
+/// Parse all `a=rtpmap` entries on `m`.
+pub fn MediaDescription.rtpmaps(m: MediaDescription) -> Vec<RtpMap> fails { SipSdpError } {
+    let out: Vec<RtpMap> = Vec.new<RtpMap>()
+    for i in 0u64..m.attributes.len() {
+        if m.attributes.get_view(i) is .Some(a) {
+            if a.name == "rtpmap" {
+                let .Some(v) = a.value else { fail .InvalidSdpAttribute { at: 0u64 } }
+                out.push(parse_rtpmap(v)?)
+            }
+        }
+    }
+    out
+}
+
+/// Parse all `a=fmtp` entries on `m`.
+pub fn MediaDescription.fmtps(m: MediaDescription) -> Vec<Fmtp> fails { SipSdpError } {
+    let out: Vec<Fmtp> = Vec.new<Fmtp>()
+    for i in 0u64..m.attributes.len() {
+        if m.attributes.get_view(i) is .Some(a) {
+            if a.name == "fmtp" {
+                let .Some(v) = a.value else { fail .InvalidSdpAttribute { at: 0u64 } }
+                out.push(parse_fmtp(v)?)
+            }
+        }
+    }
+    out
+}
+
+/// Parse all `a=candidate` ICE entries on `m`.
+pub fn MediaDescription.ice_candidates(m: MediaDescription) -> Vec<IceCandidate> fails { SipSdpError } {
+    let out: Vec<IceCandidate> = Vec.new<IceCandidate>()
+    for i in 0u64..m.attributes.len() {
+        if m.attributes.get_view(i) is .Some(a) {
+            if a.name == "candidate" {
+                let .Some(v) = a.value else { fail .InvalidSdpAttribute { at: 0u64 } }
+                out.push(parse_ice_candidate(v)?)
+            }
+        }
+    }
+    out
+}
+
+/// Parse all `a=ssrc` entries on `m`.
+pub fn MediaDescription.ssrcs(m: MediaDescription) -> Vec<SsrcAttribute> fails { SipSdpError } {
+    let out: Vec<SsrcAttribute> = Vec.new<SsrcAttribute>()
+    for i in 0u64..m.attributes.len() {
+        if m.attributes.get_view(i) is .Some(a) {
+            if a.name == "ssrc" {
+                let .Some(v) = a.value else { fail .InvalidSdpAttribute { at: 0u64 } }
+                out.push(parse_ssrc(v)?)
+            }
+        }
+    }
+    out
+}

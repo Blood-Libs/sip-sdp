@@ -1,0 +1,278 @@
+/// Error types, RFC 3261 token LUTs, and zero-allocation ASCII byte scanning primitives for `sip_sdp`.
+namespace sip_sdp
+
+/// Errors returned while parsing, framing, validating, or building SIP (RFC 3261) and SDP (RFC 8866) structures.
+@derive(Copy, Eq, Show)
+pub enum SipSdpError {
+    /// Input buffer or string is empty.
+    Empty,
+    /// Invalid RFC 3261 `token` character or empty token at byte `at`.
+    InvalidToken { pub at: u64 },
+    /// Malformed SIP Request-Line or Status-Line at byte `at`.
+    InvalidStartLine { pub at: u64 },
+    /// Malformed or unsupported SIP protocol version (expected `SIP/x.y`) at byte `at`.
+    InvalidVersion { pub at: u64 },
+    /// Invalid SIP response status code (expected 3 ASCII digits in `100..=699`) at byte `at`.
+    InvalidStatusCode { pub at: u64 },
+    /// Malformed SIP header line or missing `:` separator at byte `at`.
+    InvalidHeader { pub at: u64 },
+    /// Malformed `sip:` or `sips:` URI at byte `at`.
+    InvalidUri { pub at: u64 },
+    /// Malformed RFC 3261 `name-addr` or `addr-spec` header value at byte `at`.
+    InvalidNameAddr { pub at: u64 },
+    /// Malformed RFC 3261 `Via` header value at byte `at`.
+    InvalidVia { pub at: u64 },
+    /// Malformed RFC 3261 `CSeq` header value at byte `at`.
+    InvalidCSeq { pub at: u64 },
+    /// Malformed `Authorization`, `WWW-Authenticate`, `Proxy-Authenticate`, or `Proxy-Authorization` value at byte `at`.
+    InvalidAuth { pub at: u64 },
+    /// Malformed, overflowing, or conflicting `Content-Length` header value at byte `at`.
+    InvalidContentLength { pub at: u64 },
+    /// SIP message body is shorter than declared `Content-Length` (`expected` bytes needed, `found` bytes available).
+    IncompleteFrame { pub expected: u64, pub found: u64 },
+    /// Malformed RFC 8866 SDP line (expected `<type>=<value>`) at byte `at`.
+    InvalidSdpLine { pub at: u64 },
+    /// Invalid SDP protocol version (`v=0` is required by RFC 8866 §5.1) at byte `at`.
+    InvalidSdpVersion { pub at: u64 },
+    /// Missing mandatory RFC 8866 SDP field (`'v'`, `'o'`, `'s'`, or `'t'`).
+    MissingSdpField { pub field: u8 },
+    /// Malformed SDP `o=` origin line at byte `at`.
+    InvalidSdpOrigin { pub at: u64 },
+    /// Malformed SDP `c=` connection line at byte `at`.
+    InvalidSdpConnection { pub at: u64 },
+    /// Malformed SDP `b=` bandwidth line at byte `at`.
+    InvalidSdpBandwidth { pub at: u64 },
+    /// Malformed SDP `t=` timing or `r=` repeat line at byte `at`.
+    InvalidSdpTiming { pub at: u64 },
+    /// Malformed SDP `m=` media description line at byte `at`.
+    InvalidSdpMedia { pub at: u64 },
+    /// Malformed SDP `a=` attribute value (rtpmap, fmtp, candidate, fingerprint, ssrc, group, setup) at byte `at`.
+    InvalidSdpAttribute { pub at: u64 },
+    /// Input bytes are not valid UTF-8 where UTF-8 text is required at byte `at`.
+    InvalidUtf8 { pub at: u64 },
+    /// Missing or invalid parameter for Digest authentication calculation or unsupported algorithm.
+    UnsupportedAlgorithm,
+}
+
+/// Format a `SipSdpError` as a human-readable diagnostic string.
+pub fn SipSdpError.format(e: SipSdpError) -> str {
+    match e {
+        .Empty => "input is empty",
+        .InvalidToken { at } => "invalid RFC 3261 token at byte offset ${at}",
+        .InvalidStartLine { at } => "invalid SIP start-line at byte offset ${at}",
+        .InvalidVersion { at } => "invalid SIP version (expected SIP/x.y) at byte offset ${at}",
+        .InvalidStatusCode { at } => "invalid SIP status code (expected 100..=699) at byte offset ${at}",
+        .InvalidHeader { at } => "invalid SIP header at byte offset ${at}",
+        .InvalidUri { at } => "invalid SIP/SIPS URI at byte offset ${at}",
+        .InvalidNameAddr { at } => "invalid SIP name-addr / addr-spec at byte offset ${at}",
+        .InvalidVia { at } => "invalid SIP Via header at byte offset ${at}",
+        .InvalidCSeq { at } => "invalid SIP CSeq header at byte offset ${at}",
+        .InvalidAuth { at } => "invalid SIP Digest authentication header at byte offset ${at}",
+        .InvalidContentLength { at } => "invalid or conflicting Content-Length header at byte offset ${at}",
+        .IncompleteFrame { expected, found } => "incomplete SIP message body: expected ${expected} bytes, found ${found}",
+        .InvalidSdpLine { at } => "invalid RFC 8866 SDP line at byte offset ${at}",
+        .InvalidSdpVersion { at } => "invalid SDP version (expected v=0) at byte offset ${at}",
+        .MissingSdpField { field } => "missing required SDP field (type byte ${field})",
+        .InvalidSdpOrigin { at } => "invalid SDP origin (o=) line at byte offset ${at}",
+        .InvalidSdpConnection { at } => "invalid SDP connection (c=) line at byte offset ${at}",
+        .InvalidSdpBandwidth { at } => "invalid SDP bandwidth (b=) line at byte offset ${at}",
+        .InvalidSdpTiming { at } => "invalid SDP timing (t=/r=) line at byte offset ${at}",
+        .InvalidSdpMedia { at } => "invalid SDP media (m=) line at byte offset ${at}",
+        .InvalidSdpAttribute { at } => "invalid SDP attribute (a=) at byte offset ${at}",
+        .InvalidUtf8 { at } => "invalid UTF-8 sequence at byte offset ${at}",
+        .UnsupportedAlgorithm => "unsupported Digest algorithm or missing required Digest parameter",
+    }
+}
+
+// --- RFC 3261 §25.1 Token LUT & Byte Classifiers ---
+
+/// 256-byte O(1) lookup table for RFC 3261 §25.1 `token`:
+/// `alphanum / "-" / "." / "!" / "%" / "*" / "_" / "+" / "`" / "'" / "~"`
+priv const SIP_TOKEN_LUT: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 32..47: SP(32)=0, !(33)=1, "(34)=0, #(35)=0, $(36)=0, %(37)=1, &(38)=0, '(39)=1,
+    //         ((40)=0, )(41)=0, *(42)=1, +(43)=1, ,(44)=0, -(45)=1, .(46)=1, /(47)=0
+    0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 1u8, 1u8, 0u8, 1u8, 1u8, 0u8,
+    // 48..63: 0-9(48..57)=1, :(58)..?(63)=0
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 64..79: @(64)=0, A-O(65..79)=1
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 80..95: P-Z(80..90)=1, [(91)..^(94)=0, _(95)=1
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    // 96..111: `(96)=1, a-o(97..111)=1
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 112..127: p-z(112..122)=1, {(123)=0, |(124)=0, }(125)=0, ~(126)=1, DEL(127)=0
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// True iff `b` is a valid RFC 3261 §25.1 `token` byte.
+@inline
+pub fn is_sip_token_byte(b: u8) -> bool {
+    SIP_TOKEN_LUT[b.to_u64()] != 0u8
+}
+
+/// Zero-allocation validator for RFC 3261 §25.1 `token = 1*(alphanum / "-" / "." / "!" / "%" / "*" / "_" / "+" / "`" / "'" / "~")`.
+/// Verified under `@budget(max_heap_allocs: 0)`.
+pub fn is_valid_sip_token_bytes(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    if n == 0u64 { return false }
+    for i in 0u64..n {
+        if SIP_TOKEN_LUT[bytes[i].to_u64()] == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-allocation validator for RFC 3261 §25.1 `token` on `str`.
+/// Verified under `@budget(max_heap_allocs: 0)`.
+pub fn is_valid_sip_token(s: str) -> bool {
+    let b: [u8] = s
+    is_valid_sip_token_bytes(b)
+}
+
+/// True iff `b` is an ASCII decimal digit (`'0'..'9'`).
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// True iff `b` is an ASCII hexadecimal digit (`0-9`, `A-F`, `a-f`).
+@inline
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+/// True iff `b` is ASCII linear whitespace (SP `0x20` or HTAB `0x09`).
+@inline
+priv fn is_lws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+/// Convert ASCII uppercase `A-Z` to lowercase `a-z`.
+@inline
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Zero-allocation exact equality between `a[lo..hi]` and `b`.
+@inline
+priv fn slice_eq(a: [u8], lo: u64, hi: u64, b: [u8]) -> bool {
+    if hi - lo != b.len() { return false }
+    for i in 0u64..b.len() {
+        if a[lo + i] != b[i] { return false }
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive equality between `a[lo..hi]` and lowercase literal `lower_b`.
+@inline
+priv fn slice_eq_lower(a: [u8], lo: u64, hi: u64, lower_b: [u8]) -> bool {
+    if hi - lo != lower_b.len() { return false }
+    for i in 0u64..lower_b.len() {
+        if ascii_lower_byte(a[lo + i]) != lower_b[i] { return false }
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive equality between two strings.
+@inline
+priv fn str_eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    for i in 0u64..ab.len() {
+        if ascii_lower_byte(ab[i]) != ascii_lower_byte(bb[i]) { return false }
+    }
+    true
+}
+
+/// Trim leading and trailing SP/HTAB from `bytes[lo..hi]` without allocating.
+@inline
+priv fn trim_lws_range(bytes: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let a: u64 = lo
+    let b: u64 = hi
+    while a < b && is_lws_byte(bytes[a]) { a += 1u64 }
+    while b > a && is_lws_byte(bytes[b - 1u64]) { b -= 1u64 }
+    (a, b)
+}
+
+/// Parse an unsigned 64-bit decimal integer from `bytes[lo..hi]` with overflow checking and zero allocations.
+priv fn parse_u64_range(bytes: [u8], lo: u64, hi: u64) -> Option<u64> {
+    if lo >= hi { return .None }
+    let acc: u64 = 0u64
+    let max_div10: u64 = std.u64.MAX / 10u64
+    let max_rem10: u64 = std.u64.MAX % 10u64
+    for i in lo..hi {
+        let ch: u8 = bytes[i]
+        if !is_ascii_digit(ch) { return .None }
+        let d: u64 = (ch - 48u8).to_u64()
+        if acc > max_div10 || (acc == max_div10 && d > max_rem10) { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+/// Parse an unsigned 32-bit decimal integer from `bytes[lo..hi]` with zero allocations.
+@inline
+priv fn parse_u32_range(bytes: [u8], lo: u64, hi: u64) -> Option<u32> {
+    let .Some(v) = parse_u64_range(bytes, lo, hi) else { return .None }
+    if v > 4_294_967_295u64 { return .None }
+    .Some(v.to_u32())
+}
+
+/// Parse an unsigned 16-bit decimal integer from `bytes[lo..hi]` with zero allocations.
+@inline
+priv fn parse_u16_range(bytes: [u8], lo: u64, hi: u64) -> Option<u16> {
+    let .Some(v) = parse_u64_range(bytes, lo, hi) else { return .None }
+    if v > 65535u64 { return .None }
+    .Some(v.to_u16())
+}
+
+/// Parse an unsigned 8-bit decimal integer from `bytes[lo..hi]` with zero allocations.
+@inline
+priv fn parse_u8_range(bytes: [u8], lo: u64, hi: u64) -> Option<u8> {
+    let .Some(v) = parse_u64_range(bytes, lo, hi) else { return .None }
+    if v > 255u64 { return .None }
+    .Some(v.to_u8())
+}
+
+/// Extract an owned UTF-8 `str` from `bytes[lo..hi]`, mapping malformed UTF-8 to `SipSdpError.InvalidUtf8`.
+priv fn slice_to_owned_str(bytes: [u8], lo: u64, hi: u64) -> str fails { SipSdpError } {
+    if lo >= hi { return "" }
+    try {
+        std.text.from_utf8_slice(bytes[lo..hi])?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at: lo + at },
+    }
+}
+
+/// Validate that all bytes in `bytes[lo..hi]` form valid RFC 3261 `token`.
+@inline
+priv fn is_valid_token_range(bytes: [u8], lo: u64, hi: u64) -> bool {
+    if lo >= hi { return false }
+    for i in lo..hi {
+        if SIP_TOKEN_LUT[bytes[i].to_u64()] == 0u8 { return false }
+    }
+    true
+}
+
+/// Encode raw bytes as lowercase hexadecimal `str`.
+priv fn bytes_to_lower_hex(data: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        let b: u64 = data[i].to_u64()
+        out.push_byte(std.enc.hex_digit_lower(b >> 4u64))
+        out.push_byte(std.enc.hex_digit_lower(b & 15u64))
+    }
+    out.to_str() ?? ""
+}

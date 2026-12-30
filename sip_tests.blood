@@ -1,0 +1,348 @@
+/// Tests for RFC 3261 SIP messages: literal RFC 3261 INVITE with SDP body, 200 OK,
+/// REGISTER with compact headers + `Contact: *`, 401 Digest Auth (RFC 2617 MD5 & RFC 7616 SHA-256),
+/// multi-hop Via + LWS header folding, `build_sip_response`, and `sip_to_json`.
+namespace sip_sdp
+
+test "sip: literal RFC 3261 INVITE from Alice to Bob with full SDP body + SIP->SDP bridge" {
+    let sdp_body: str = "v=0\r\no=alice 2890844526 2890844526 IN IP4 host.atlanta.com\r\ns=-\r\nc=IN IP4 host.atlanta.com\r\nt=0 0\r\nm=audio 49172 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+    let raw_invite: str = "INVITE sip:bob@biloxi.com SIP/2.0\r\nVia: SIP/2.0/UDP pc33.atlanta.com;branch=z9hG4bK776asdhds\r\nMax-Forwards: 70\r\nTo: Bob <sip:bob@biloxi.com>\r\nFrom: Alice <sip:alice@atlanta.com>;tag=1928301774\r\nCall-ID: a84b4c76e66710@pc33.atlanta.com\r\nCSeq: 314159 INVITE\r\nContact: <sip:alice@pc33.atlanta.com>\r\nContent-Type: application/sdp\r\nContent-Length: ${sdp_body.len()}\r\n\r\n${sdp_body}"
+
+    let msg: SipMessage = parse_sip_str(raw_invite)?
+    match msg {
+        .Request { method, uri, version, .. } => {
+            assert method == .Invite
+            assert uri.user == .Some("bob")
+            assert uri.host == "biloxi.com"
+            assert version == SipVersion.v2_0()
+        },
+        .Response { .. } => assert false,
+    }
+
+    assert msg.max_forwards()? == .Some(70u32)
+    assert msg.call_id() == .Some("a84b4c76e66710@pc33.atlanta.com")
+    assert msg.content_type() == .Some("application/sdp")
+    assert msg.content_length()? == .Some(sdp_body.len())
+
+    let vias: Vec<Via> = msg.via_headers()?
+    assert vias.len() == 1u64
+    assert vias[0u64].transport == "UDP"
+    assert vias[0u64].host == "pc33.atlanta.com"
+    assert vias[0u64].branch() == .Some("z9hG4bK776asdhds")
+    assert vias[0u64].has_rfc3261_magic_cookie()
+
+    let .Some(from_h) = msg.from_header()? else { assert false }
+    assert from_h.display_name == .Some("Alice")
+    assert from_h.uri.user == .Some("alice")
+    assert from_h.tag() == .Some("1928301774")
+
+    let .Some(to_h) = msg.to_header()? else { assert false }
+    assert to_h.display_name == .Some("Bob")
+    assert to_h.tag() == .None
+
+    let .Some(cseq) = msg.cseq()? else { assert false }
+    assert cseq.sequence == 314159u32
+    assert cseq.method == .Invite
+
+    // Bridge SIP -> SDP directly
+    let sdp: SessionDescription = msg.parse_sdp_body()?
+    assert sdp.version == 0u8
+    assert sdp.origin.username == "alice"
+    assert sdp.origin.unicast_address == "host.atlanta.com"
+    assert sdp.media.len() == 1u64
+    assert sdp.media[0u64].media_type == "audio"
+    assert sdp.media[0u64].port == 49172u16
+    let maps: Vec<RtpMap> = sdp.media[0u64].rtpmaps()?
+    assert maps.len() == 1u64
+    assert maps[0u64].encoding_name == "PCMU"
+    assert maps[0u64].clock_rate == 8000u32
+
+    // Canonical wire round-trip
+    let wire: Vec<u8> = format_sip(msg)
+    let reparsed: SipMessage = parse_sip(wire.view_of())?
+    assert reparsed == msg
+}
+
+test "sip: REGISTER with RFC 3261 §7.3.3 compact headers (v/f/t/i/m/l/c/e/s/k/o/u/r) and Contact wildcard" {
+    let raw: str = "REGISTER sip:registrar.biloxi.com SIP/2.0\r\nv: SIP/2.0/UDP bobspc.biloxi.com:5060;branch=z9hG4bKnashds7;rport;received=192.0.2.4\r\nf: Bob <sip:bob@biloxi.com>;tag=456248\r\nt: Bob <sip:bob@biloxi.com>\r\ni: 843817637684230@998sdasdh09\r\nCSeq: 1826 REGISTER\r\nm: *\r\nExpires: 0\r\nc: text/plain\r\ne: identity\r\ns: Unregister all\r\nk: path, outbound\r\no: reg\r\nu: presence, dialog\r\nr: <sip:carol@chicago.com>\r\nl: 2\r\n\r\nok"
+
+    let msg: SipMessage = parse_sip_str(raw)?
+    assert msg.get_header("Via").is_some()
+    assert msg.get_header("From") == .Some("Bob <sip:bob@biloxi.com>;tag=456248")
+    assert msg.get_header("To") == .Some("Bob <sip:bob@biloxi.com>")
+    assert msg.call_id() == .Some("843817637684230@998sdasdh09")
+    assert msg.contact()? == .Some(.Wildcard)
+    assert Contact.Wildcard.format() == "*"
+    assert msg.content_type() == .Some("text/plain")
+    assert msg.get_header("Content-Encoding") == .Some("identity")
+    assert msg.get_header("Subject") == .Some("Unregister all")
+    assert msg.get_header("Supported") == .Some("path, outbound")
+    assert msg.get_header("Event") == .Some("reg")
+    assert msg.get_header("Allow-Events") == .Some("presence, dialog")
+    assert msg.get_header("Refer-To") == .Some("<sip:carol@chicago.com>")
+    assert msg.content_length()? == .Some(2u64)
+    assert msg.body_str()? == "ok"
+
+    let vias: Vec<Via> = msg.via_headers()?
+    assert vias.len() == 1u64
+    assert vias[0u64].port == .Some(5060u16)
+    assert vias[0u64].has_rport()
+    assert vias[0u64].rport() == .None
+    assert vias[0u64].received() == .Some("192.0.2.4")
+
+    // Verify all 13 compact expansions explicitly (upper and lower case)
+    assert expand_compact_header_name("v") == "Via"
+    assert expand_compact_header_name("V") == "Via"
+    assert expand_compact_header_name("f") == "From"
+    assert expand_compact_header_name("t") == "To"
+    assert expand_compact_header_name("i") == "Call-ID"
+    assert expand_compact_header_name("m") == "Contact"
+    assert expand_compact_header_name("l") == "Content-Length"
+    assert expand_compact_header_name("c") == "Content-Type"
+    assert expand_compact_header_name("e") == "Content-Encoding"
+    assert expand_compact_header_name("s") == "Subject"
+    assert expand_compact_header_name("k") == "Supported"
+    assert expand_compact_header_name("o") == "Event"
+    assert expand_compact_header_name("u") == "Allow-Events"
+    assert expand_compact_header_name("r") == "Refer-To"
+}
+
+test "sip: multi-hop Via (comma + multi-line), Route/Record-Route, and LWS header folding" {
+    let raw: str = "INVITE sip:bob@192.0.2.4 SIP/2.0\r\nVia: SIP/2.0/TLS proxy2.biloxi.com:5061;branch=z9hG4bK-hop2;rport=52001,\r\n  SIP/2.0/TCP [2001:db8::10]:5060;branch=z9hG4bK-hop1;ttl=16\r\nVia: SIP/2.0/UDP pc33.atlanta.com:5060;\r\n\tbranch=z9hG4bK-origin;received=192.0.2.1\r\nRecord-Route: <sip:proxy2.biloxi.com;lr>,\r\n <sip:proxy1.atlanta.com;lr>\r\nRoute: <sip:edge.example.com:5060;transport=tcp;lr>\r\nSubject: Weekly\r\n   Architecture\r\n\tReview\r\nFrom: <sip:alice@atlanta.com>;tag=111\r\nTo: <sip:bob@biloxi.com>\r\nCall-ID: fold-001@atlanta.com\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
+
+    let msg: SipMessage = parse_sip_str(raw)?
+
+    // Folded Subject collapsed to single spaces
+    assert msg.get_header("Subject") == .Some("Weekly Architecture Review")
+
+    // All 3 Via hops across 2 headers (one comma-separated & folded, one folded)
+    let vias: Vec<Via> = msg.via_headers()?
+    assert vias.len() == 3u64
+    assert vias[0u64].transport == "TLS"
+    assert vias[0u64].host == "proxy2.biloxi.com"
+    assert vias[0u64].port == .Some(5061u16)
+    assert vias[0u64].rport() == .Some(52001u16)
+    assert vias[1u64].transport == "TCP"
+    assert vias[1u64].host == "[2001:db8::10]"
+    assert vias[1u64].ttl() == .Some(16u8)
+    assert vias[2u64].transport == "UDP"
+    assert vias[2u64].host == "pc33.atlanta.com"
+    assert vias[2u64].branch() == .Some("z9hG4bK-origin")
+    assert vias[2u64].received() == .Some("192.0.2.1")
+
+    // Record-Route and Route
+    let rrs: Vec<NameAddr> = msg.record_routes()?
+    assert rrs.len() == 2u64
+    assert rrs[0u64].uri.host == "proxy2.biloxi.com"
+    assert rrs[0u64].uri.is_lr()
+    assert rrs[1u64].uri.host == "proxy1.atlanta.com"
+    assert rrs[1u64].uri.is_lr()
+
+    let routes: Vec<NameAddr> = msg.routes()?
+    assert routes.len() == 1u64
+    assert routes[0u64].uri.transport() == .Some("tcp")
+    assert routes[0u64].uri.is_lr()
+}
+
+test "sip: 401 Unauthorized Digest Auth parsing + RFC 2617 MD5 & RFC 7616 SHA-256 official test vectors" {
+    let resp401: str = "SIP/2.0 401 Unauthorized\r\nVia: SIP/2.0/UDP pc33.atlanta.com;branch=z9hG4bK776asdhds\r\nFrom: Alice <sip:alice@atlanta.com>;tag=1928301774\r\nTo: Bob <sip:bob@biloxi.com>;tag=9999\r\nCall-ID: auth-1@atlanta.com\r\nCSeq: 1 REGISTER\r\nWWW-Authenticate: Digest realm=\"atlanta.com\", domain=\"sip:boxesbybob.com\", qop=\"auth, auth-int\", nonce=\"f84f1cec41e6cbe5aea9c8e88d359\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\", stale=FALSE, algorithm=SHA-256\r\nContent-Length: 0\r\n\r\n"
+
+    let m401: SipMessage = parse_sip_str(resp401)?
+    let .Some(chal) = m401.www_authenticate()? else { assert false }
+    assert chal.scheme == "Digest"
+    assert chal.realm == .Some("atlanta.com")
+    assert chal.domain == .Some("sip:boxesbybob.com")
+    assert chal.qop == .Some("auth, auth-int")
+    assert chal.nonce == .Some("f84f1cec41e6cbe5aea9c8e88d359")
+    assert chal.opaque == .Some("5ccc069c403ebaf9f0171e9517f40e41")
+    assert chal.stale == .Some(false)
+    assert chal.algorithm == .Some("SHA-256")
+    assert parse_digest_auth(chal.format())? == chal
+
+    // Official RFC 2617 §3.2.2.1 MD5 Digest test vector!
+    let md5_resp: str = compute_digest_response_md5_sha256(DigestInput {
+        algorithm: .Md5,
+        username: "Mufasa",
+        realm: "testrealm@host.com",
+        password: "Circle Of Life",
+        method: "GET",
+        uri: "/dir/index.html",
+        nonce: "dcd98b7102dd2f0e8b11d0f600bfb0c093",
+        nc: .Some("00000001"),
+        cnonce: .Some("0a4f113b"),
+        qop: .Some("auth"),
+    })?
+    assert md5_resp == "6629fae49393a05397450978507c4ef1"
+
+    // Official RFC 7616 §3.9.1 SHA-256 Digest test vector!
+    let sha256_resp: str = compute_digest_response_md5_sha256(DigestInput {
+        algorithm: .Sha256,
+        username: "Mufasa",
+        realm: "http-auth@example.org",
+        password: "Circle of Life",
+        method: "GET",
+        uri: "/dir/index.html",
+        nonce: "7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v",
+        nc: .Some("00000001"),
+        cnonce: .Some("f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ"),
+        qop: .Some("auth"),
+    })?
+    assert sha256_resp == "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1"
+
+    // Parse Authorization header and verify `DigestParams.compute_response` matches!
+    let auth_req: str = "INVITE sip:bob@biloxi.com SIP/2.0\r\nProxy-Authorization: Digest username=\"Mufasa\", realm=\"http-auth@example.org\", nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", uri=\"/dir/index.html\", algorithm=SHA-256, qop=auth, nc=00000001, cnonce=\"f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ\", response=\"753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1\"\r\nContent-Length: 0\r\n\r\n"
+    let ma: SipMessage = parse_sip_str(auth_req)?
+    let .Some(pa) = ma.proxy_authorization()? else { assert false }
+    assert pa.compute_response("GET", "Circle of Life")? == "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1"
+    assert pa.response == .Some("753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1")
+
+    // Verify RFC 2069 legacy mode (no qop), MD5-sess, and auth-int
+    let r2069: str = compute_digest_response(DigestInput {
+        algorithm: .Md5,
+        username: "alice",
+        realm: "atlanta.com",
+        password: "secret",
+        method: "REGISTER",
+        uri: "sip:atlanta.com",
+        nonce: "abc123",
+    })?
+    assert r2069.len() == 32u64
+    let r_sess: str = compute_digest_response(DigestInput {
+        algorithm: .Sha256Sess,
+        username: "alice",
+        realm: "atlanta.com",
+        password: "secret",
+        method: "INVITE",
+        uri: "sip:bob@biloxi.com",
+        nonce: "n1",
+        nc: .Some("00000001"),
+        cnonce: .Some("c1"),
+        qop: .Some("auth"),
+    })?
+    assert r_sess.len() == 64u64
+    let r_int: str = compute_digest_response_with_body(DigestInput {
+        algorithm: .Sha256,
+        username: "alice",
+        realm: "atlanta.com",
+        password: "secret",
+        method: "INVITE",
+        uri: "sip:bob@biloxi.com",
+        nonce: "n1",
+        nc: .Some("00000001"),
+        cnonce: .Some("c1"),
+        qop: .Some("auth-int"),
+    }, "v=0\r\n")?
+    assert r_int.len() == 64u64
+}
+
+test "sip: build_sip_response (100 Trying, 180 Ringing, 200 OK with SDP, 486 Busy Here) and all SIP methods" {
+    let raw_req: str = "INVITE sip:bob@biloxi.com SIP/2.0\r\nVia: SIP/2.0/UDP proxy.atlanta.com;branch=z9hG4bK-p1\r\nVia: SIP/2.0/UDP pc33.atlanta.com;branch=z9hG4bK-u1\r\nRecord-Route: <sip:proxy.atlanta.com;lr>\r\nFrom: Alice <sip:alice@atlanta.com>;tag=1928301774\r\nTo: Bob <sip:bob@biloxi.com>\r\nCall-ID: call-resp-test@atlanta.com\r\nCSeq: 42 INVITE\r\nContent-Length: 0\r\n\r\n"
+    let req: SipMessage = parse_sip_str(raw_req)?
+    let empty: [u8; 0] = []
+
+    // 100 Trying (no To tag, no Record-Route)
+    let r100: SipMessage = build_sip_response(req, 100u16, "Trying", .None, empty)?
+    assert r100.via_headers()?.len() == 2u64
+    assert r100.record_routes()?.is_empty()
+    assert r100.to_header()?.unwrap_or(parse_to("<sip:x@y>")?).tag() == .None
+    assert r100.call_id() == .Some("call-resp-test@atlanta.com")
+    assert r100.content_length()? == .Some(0u64)
+
+    // 180 Ringing (adds To tag, copies Record-Route)
+    let r180: SipMessage = build_sip_response(req, 180u16, "Ringing", .Some("bobtag-1"), empty)?
+    assert r180.record_routes()?.len() == 1u64
+    let .Some(to180) = r180.to_header()? else { assert false }
+    assert to180.tag() == .Some("bobtag-1")
+
+    // 200 OK with SDP body
+    let ans_sdp: SessionDescription = parse_sdp("v=0\r\no=bob 2890844527 2890844527 IN IP4 bob.biloxi.com\r\ns=-\r\nc=IN IP4 bob.biloxi.com\r\nt=0 0\r\nm=audio 3456 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n")?
+    let r200: SipMessage = build_sip_response_with_sdp(req, 200u16, "OK", .Some("bobtag-1"), ans_sdp)?
+    assert r200.content_type() == .Some("application/sdp")
+    assert r200.parse_sdp_body()? == ans_sdp
+    let wire200: Vec<u8> = format_sip(r200)
+    assert parse_sip(wire200.view_of())? == r200
+
+    // 486 Busy Here (no Record-Route, uses default reason when empty)
+    let r486: SipMessage = build_sip_response(req, 486u16, "", .Some("busytag"), empty)?
+    match r486 {
+        .Response { status_code, reason, .. } => {
+            assert status_code == 486u16
+            assert reason == "Busy Here"
+        },
+        .Request { .. } => assert false,
+    }
+    assert r486.record_routes()?.is_empty()
+
+    // Cannot build response from a response
+    assert (try build_sip_response(r200, 200u16, "OK", .None, empty)).is_err()
+
+    // All 14 RFC methods + Extension
+    assert SipMethod.parse("INVITE")? == .Invite
+    assert SipMethod.parse("ACK")? == .Ack
+    assert SipMethod.parse("BYE")? == .Bye
+    assert SipMethod.parse("CANCEL")? == .Cancel
+    assert SipMethod.parse("REGISTER")? == .Register
+    assert SipMethod.parse("OPTIONS")? == .Options
+    assert SipMethod.parse("PRACK")? == .Prack
+    assert SipMethod.parse("SUBSCRIBE")? == .Subscribe
+    assert SipMethod.parse("NOTIFY")? == .Notify
+    assert SipMethod.parse("PUBLISH")? == .Publish
+    assert SipMethod.parse("INFO")? == .Info
+    assert SipMethod.parse("REFER")? == .Refer
+    assert SipMethod.parse("MESSAGE")? == .Message
+    assert SipMethod.parse("UPDATE")? == .Update
+    assert SipMethod.parse("PING")? == .Extension("PING")
+    assert (try SipMethod.parse("BAD METHOD")).is_err()
+}
+
+test "sip: sip_to_json produces strictly valid RFC 8259 JSON with embedded SDP" {
+    let sdp_body: str = "v=0\r\no=alice 100 100 IN IP4 198.51.100.1\r\ns=Call\r\nt=0 0\r\nm=audio 49170 RTP/AVP 0\r\n"
+    let raw: str = "INVITE sip:bob@biloxi.com SIP/2.0\r\nCall-ID: json-01@atlanta.com\r\nContent-Type: application/sdp\r\nContent-Length: ${sdp_body.len()}\r\n\r\n${sdp_body}"
+    let msg: SipMessage = parse_sip_str(raw)?
+    let j: str = sip_to_json(msg)
+
+    let v: std.json.Value = std.json.decode<std.json.Value>(j)?
+    assert v.get_view("kind") is .Some(k) && k.as_str() == .Some("request")
+    assert v.get_view("method") is .Some(m) && m.as_str() == .Some("INVITE")
+    assert v.get_view("call_id") is .Some(c) && c.as_str() == .Some("json-01@atlanta.com")
+    assert v.get_view("content_type") is .Some(ct) && ct.as_str() == .Some("application/sdp")
+    assert v.get_view("sdp") is .Some(sd) && sd.get_view("session_name") is .Some(sn) && sn.as_str() == .Some("Call")
+
+    // Binary non-UTF-8 SIP body exports as `body: null` + `body_hex`
+    let bin_msg: SipMessage = .Response {
+        version: SipVersion.v2_0(),
+        status_code: 200u16,
+        reason: "OK",
+        headers: [SipHeader { name: "Content-Type", value: "application/octet-stream" }],
+        body: [0xffu8, 0x00u8, 0xabu8, 0xcdu8],
+    }
+    let jb: str = sip_to_json(bin_msg)
+    let vb: std.json.Value = std.json.decode<std.json.Value>(jb)?
+    assert vb.get_view("kind") is .Some(kb) && kb.as_str() == .Some("response")
+    assert vb.get_view("status_code") is .Some(sc) && sc.as_u64() == .Some(200u64)
+    assert vb.get_view("body_hex") is .Some(bh) && bh.as_str() == .Some("ff00abcd")
+    assert bin_msg.body_bytes() == [0xffu8, 0x00u8, 0xabu8, 0xcdu8]
+}
+
+test "sip: multi-contact header with commas in display name, existing To tag preservation, and error formatting" {
+    let raw: str = "SIP/2.0 302 Moved Temporarily\r\nVia: SIP/2.0/UDP pc33.atlanta.com;branch=z9hG4bK999\r\nFrom: <sip:alice@atlanta.com>;tag=a1\r\nTo: <sip:bob@biloxi.com>;tag=existing\r\nCall-ID: m302@atlanta.com\r\nCSeq: 1 INVITE\r\nContact: \"Smith, Bob\" <sip:bob@home.biloxi.com>;q=0.8, <sips:bob@mobile.biloxi.com;transport=tls>;q=0.5\r\nContent-Length: 0\r\n\r\n"
+    let msg: SipMessage = parse_sip_str(raw)?
+    let .Some(Contact.Addresses(addrs)) = msg.contact()? else { assert false }
+    assert addrs.len() == 2u64
+    assert addrs[0u64].display_name == .Some("Smith, Bob")
+    assert addrs[0u64].get_param("q") == .Some("0.8")
+    assert addrs[1u64].uri.scheme == .Sips
+    assert addrs[1u64].uri.transport() == .Some("tls")
+    assert addrs[1u64].get_param("q") == .Some("0.5")
+
+    // Re-INVITE already carrying To `;tag=` keeps the existing tag unchanged in `build_sip_response`
+    let reinvite: SipMessage = parse_sip_str("INVITE sip:bob@biloxi.com SIP/2.0\r\nVia: SIP/2.0/UDP a.com;branch=z9hG4bK1\r\nFrom: <sip:alice@a.com>;tag=f1\r\nTo: <sip:bob@b.com>;tag=keepme\r\nCall-ID: re-1\r\nCSeq: 2 INVITE\r\nContent-Length: 0\r\n\r\n")?
+    let empty: [u8; 0] = []
+    let r200: SipMessage = build_sip_response(reinvite, 200u16, "OK", .Some("ignored"), empty)?
+    let .Some(to200) = r200.to_header()? else { assert false }
+    assert to200.tag() == .Some("keepme")
+
+    // Verify diagnostic error formatting works across error variants
+    assert SipSdpError.Empty.format() == "input is empty"
+    assert SipSdpError.IncompleteFrame { expected: 20u64, found: 5u64 }.format().contains("20")
+    assert SipSdpError.UnsupportedAlgorithm.format().len() > 0u64
+}
