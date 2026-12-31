@@ -1,5 +1,9 @@
 # `sip_sdp`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/sip-sdp@v0.1.0 --name sip_sdp` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) **sans-I/O** parser, typed header toolkit, TCP stream framer, response builder, and JSON exporter for **SIP (IETF RFC 3261)** and **SDP (IETF RFC 8866)** with full **WebRTC SDP extensions** (ICE, DTLS, BUNDLE, SSRC, RTP/FMTP, setup).
 
 - **Pure & Sans-I/O:** `caps: []`, `0 unsafe`, `0 extern service`, zero OS/socket/clock/filesystem I/O — operates strictly on `[u8]` and `str` in memory.
@@ -136,6 +140,27 @@ blood lint
 ```
 
 The test suite comprises 20 Blood test suites (including 5 `std.Tape` property/fuzz suites and `@budget(max_heap_allocs: 0)` proofs on token validation, start-line peeking, and TCP stream framing).
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `sdp-types` 0.3.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`2996645478432202175`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 98-sip-sdp Benchmark Workload (RFC 8866 WebRTC SDP Session & Typed Media Attribute Parsing)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.230 ms/call | 0.506 ms/call | **Blood 2.20× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1656 KiB | 1976 KiB | -16% |
+| **Native ELF binary** (stripped release) | 194.6 KiB | 380.1 KiB | -49% |
+| **Release build time** (cold) | 1.6s | 7.7s | 4.8× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.442 ms/call | 0.715 ms/call | **Blood 1.62× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 76.8 KiB / **24.0 KiB** | 104.3 KiB / 36.7 KiB | -35% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 48.0 KiB / **18.8 KiB** | 70.3 KiB / 30.3 KiB | -38% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0` (0.82s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.20× faster natively** (`0.230 ms` vs `0.506 ms`) and **Blood is 1.62× faster in WASM32** (-38% `Oz` gz), with `0 unsafe`, `caps: []`, -49% native ELF, and -16% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
