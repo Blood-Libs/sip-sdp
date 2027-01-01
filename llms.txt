@@ -1,0 +1,27 @@
+# sip-sdp (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) sans-I/O RFC 3261 SIP and RFC 8866 SDP (WebRTC ICE/DTLS/BUNDLE/rtpmap/fmtp) telecom and VoIP signaling parsers & builders
+
+- Version: v0.1.0
+- Package name: sip_sdp
+- Install: `blood pkg add github:Blood-Libs/sip-sdp@v0.1.0 --name sip_sdp`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/sip-sdp
+- Docs: https://blood-libs.github.io/sip-sdp/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.230 ms vs Rust 0.506 ms (2.20x Rust/Blood)
+- WASM32: Blood 0.442 ms vs Rust 0.715 ms
+- Native ELF: Blood 194.6 KiB vs Rust 380.1 KiB (-49%)
+- Peak RSS: Blood 1656 KiB vs Rust 1976 KiB (-16%)
+
+## Modules (6 source files, 5658 LOC, 45 pub fn)
+- `error.blood` (278 LOC, 3 pub fn, 1 pub types)
+- `json.blood` (269 LOC, 2 pub fn, 0 pub types)
+- `sdp.blood` (1317 LOC, 12 pub fn, 17 pub types)
+- `sip.blood` (627 LOC, 7 pub fn, 1 pub types)
+- `sip_headers.blood` (905 LOC, 15 pub fn, 9 pub types)
+- `sip_uri.blood` (1158 LOC, 6 pub fn, 7 pub types)
