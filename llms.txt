@@ -25,3 +25,6 @@
 - `sip.blood` (627 LOC, 7 pub fn, 1 pub types)
 - `sip_headers.blood` (905 LOC, 15 pub fn, 9 pub types)
 - `sip_uri.blood` (1158 LOC, 6 pub fn, 7 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
